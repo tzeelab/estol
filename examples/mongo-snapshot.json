@@ -1,0 +1,16 @@
+{
+  "name": "mongo-snapshot",
+  "services": {
+    "mongo": {
+      "kind": "generic",
+      "image": "mongo:7",
+      "ports": { "mongo": 27017 },
+      "memory": "1g",
+      "command": ["--wiredTigerCacheSizeGB", "0.25"],
+      "snapshot": "/data/db"
+    }
+  },
+  "migrate": [["sh", "-c", "docker run -i --rm --pull never --network host mongo:7 mongosh --quiet --port \"$MONGO_PORT\" < fixtures/seed.js"]],
+  "key_paths": ["fixtures"],
+  "env": { "MONGO_URL": "mongodb://{mongo_addr}", "MONGO_PORT": "{mongo_port}" }
+}
