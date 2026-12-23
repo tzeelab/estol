@@ -14,6 +14,7 @@ jobs:
         with: {go-version: stable}
       - run: for i in postgres:16-alpine redis:7-alpine postgres:16 mysql:8.4 memcached:alpine; do docker pull $i; done
       - run: go test -tags docker -count=1 -v -timeout 15m ./... | tee out.txt
+        shell: bash   # bash -eo pipefail: a failing go test must fail the step, not tee
       - name: too many skips
         run: |
           # four heavy tests (kafka, rabbitmq, mongo, elasticsearch) are skipped on purpose because their images are not pulled

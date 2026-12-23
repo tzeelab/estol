@@ -1,9 +1,10 @@
 # Security
 
-Supported: the latest release.
+Supported: the latest release (until the first release, the `main` branch).
 
 Report a vulnerability through GitHub's private vulnerability reporting
-(Security tab, "Report a vulnerability"). Please do not open a public issue for it.
+(Security tab, "Report a vulnerability", or directly
+https://github.com/tzeelab/estol/security/advisories/new). Please do not open a public issue for it.
 
 In scope:
 - estol running commands it was not asked to run, or reading or writing outside its own state;

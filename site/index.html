@@ -484,7 +484,7 @@ Do not edit .estol.json unless the task is about the profile.</span></pre>
     </div>
     <div class="installs">
       <div class="card rv"><h3>With Go</h3><pre id="i1">go install github.com/tzeelab/estol@latest</pre><p>Puts <code>estol</code> in <code>$(go env GOPATH)/bin</code>.</p></div>
-      <div class="card rv"><h3>Release tarball</h3><pre id="i2">grep darwin_arm64 checksums.txt | shasum -a 256 -c -</pre><p>Tarballs for macOS and Linux, arm64 and amd64, and <code>checksums.txt</code> are on the Releases page. The binaries are not notarised.</p></div>
+      <div class="card rv"><h3>Release tarball</h3><pre id="i2">grep darwin_arm64 checksums.txt | shasum -a 256 -c -</pre><p>From v0.1.0 on, tarballs for macOS and Linux, arm64 and amd64, and <code>checksums.txt</code> are on the Releases page. The binaries are not notarised.</p></div>
       <div class="card rv"><h3>From source</h3><pre id="i3">git clone https://github.com/tzeelab/estol
 cd estol &amp;&amp; go build -o estol .</pre><p>Then <code>cd examples/quickstart &amp;&amp; ../../estol check</code>. <code>check</code> needs no docker.</p></div>
     </div>
@@ -732,6 +732,6 @@ renderScenario();renderStart();renderTen();
   if('IntersectionObserver' in window&&!reduce){new IntersectionObserver(function(es,o){if(es[0].isIntersecting){s.classList.add('in');o.disconnect()}},{threshold:.4}).observe(s)}else s.classList.add('in')})();
 })();
 </script>
-<noscript><div class="wrap"><p class="ns">The charts need JavaScript. Every number on this page is in docs/benchmarks.md of the repository.</p></div></noscript>
+<noscript><div class="wrap"><p class="ns">The charts need JavaScript. Every number on this page is in docs/benchmarks.md, docs/services.md or the README of the repository.</p></div></noscript>
 </body>
 </html>

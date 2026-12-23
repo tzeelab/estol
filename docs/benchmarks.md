@@ -49,11 +49,11 @@ Not equal between arms: estol's containers have memory limits (768m for Postgres
 
 | | one-time | provisioning per run | the 5 groups one after another | all 5 at once | VM memory, increase during the round | stays up between runs |
 |---|---|---|---|---|---|---|
-| compose (shared) | 6.05 s [5.98..7.11] | **0.03 s** [0.03..0.04] (`go run` as the task runner does: 0.26 s) | **16.19 s** [15.81..16.70] | collapses: 24 of 25 runs differ from the serial result | +33 MiB (runs collapse) | 560 MiB |
-| composeq | same | same | same | 17.70 s [17.16..18.76] | +42 MiB | 560 MiB |
-| tmpl | 0.97 s [0.92..1.02] | 0.21 s [0.20..0.21] | 17.56 s [17.43..17.76] | 9.13 s [8.13..10.15] | +124 MiB | 220 MiB |
-| perrun | none | 1.00 s [0.96..1.16] | 21.48 s [21.18..22.45] | **7.58 s** [7.58..7.60] | +557 MiB | 0 |
-| **estol** | golden build 2.55 s [2.49..2.89], again whenever a migration changes | 0.49 s [0.46..0.56] | 18.96 s [18.74..20.17] | **7.59 s** [7.07..8.08] | +554 MiB | 0 |
+| compose (shared) | 6.05 s [5.98..7.11] | **0.03 s** [0.03..0.04] (`go run` as the task runner does: 0.26 s) | **16.19 s** [15.81..16.70] | collapses: 24 of 25 runs differ from the serial result | +33 MiB [17..59] (runs collapse) | 560 MiB |
+| composeq | same | same | same | 17.70 s [17.16..18.76] | +42 MiB [15..109] | 560 MiB |
+| tmpl | 0.97 s [0.92..1.02] | 0.21 s [0.20..0.21] | 17.56 s [17.43..17.76] | 9.13 s [8.13..10.15] | +124 MiB [123..144] | 220 MiB |
+| perrun | none | 1.00 s [0.96..1.16] | 21.48 s [21.18..22.45] | **7.58 s** [7.58..7.60] | +557 MiB [508..607] | 0 |
+| **estol** | golden build 2.55 s [2.49..2.89], again whenever a migration changes | 0.49 s [0.46..0.56] | 18.96 s [18.74..20.17] | **7.59 s** [7.07..8.08] | +554 MiB [477..652] | 0 |
 
 ### Result 2: four heavy groups, A to D (n=3)
 
