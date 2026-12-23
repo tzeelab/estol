@@ -199,18 +199,24 @@ func TestDockerCapacityWaitAndReap(t *testing.T) {
 		}
 		return r
 	}
-	short, long := mk(3*time.Second, 0), mk(time.Hour, os.Getpid())
+	// A lease's expiry counts from the start of its Up, and every Up reaps first. On a slow machine (a CI runner needs 2 to 6 s
+	// per lease) a fixed 3 s TTL has run out before the "over the limit" check below. So the short TTL is a multiple of what
+	// one Up took here.
+	t1 := time.Now()
+	long := mk(time.Hour, os.Getpid())
+	ttl := 3*time.Since(t1) + 3*time.Second
+	short := mk(ttl, 0)
 	if _, err := a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: time.Hour}); err == nil || !strings.Contains(err.Error(), "no capacity") {
 		t.Fatalf("a lease over the limit must be refused with a capacity error, got %v", err)
 	}
-	// a waiter reaps while it waits: the 3 s lease expires, the waiter must get its slot without anyone calling gc
-	t0 := time.Now()
-	waited, err := a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: time.Hour, Wait: 30 * time.Second})
+	// a waiter reaps while it waits: the short lease expires, the waiter must get its slot without anyone calling gc
+	waited, err := a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: time.Hour, Wait: ttl + 30*time.Second})
 	if err != nil {
 		t.Fatalf("waiter: %v", err)
 	}
-	if d := time.Since(t0); d < 2*time.Second {
-		t.Fatalf("waiter got a slot after %s, before the lease could expire", d)
+	// the label holds whole seconds, so the lease may go up to a second before the time Up returned
+	if !time.Now().After(short.Expires.Truncate(time.Second)) {
+		t.Fatalf("waiter got a slot at %s, before the lease could expire at %s", time.Now().Format(time.RFC3339), short.Expires.Format(time.RFC3339))
 	}
 	if l, _ := a.Find(short.ID); l != nil {
 		t.Fatal("the expired lease is still there")
