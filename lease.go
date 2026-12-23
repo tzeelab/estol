@@ -299,7 +299,7 @@ func pidAlive(pid int) bool {
 	return err == nil || err == syscall.EPERM
 }
 
-// Reap removes dead leases and expired build containers. It returns the ids removed.
+// Reap removes dead leases, expired build containers and expired build volumes. It returns the ids removed.
 func (a *App) Reap(now time.Time) ([]string, error) {
 	leases, builds, err := a.List()
 	if err != nil {
@@ -320,6 +320,16 @@ func (a *App) Reap(now time.Time) ([]string, error) {
 		if now.After(b.Expires) {
 			a.cleanup().Run(60*time.Second, "rm", "-f", "-v", b.ID)
 			gone = append(gone, b.ID)
+		}
+	}
+	// the named volume of a generic snapshot build that crashed (a finished or interrupted build removes its own)
+	if out, err := a.cleanup().Run(30*time.Second, "volume", "ls", "--filter", "label="+lRole+"=build", "--format", `{{.Name}} {{.Label "`+lExpires+`"}}`); err == nil {
+		for _, line := range strings.Split(out, "\n") {
+			if f := strings.Fields(line); len(f) == 2 && now.After(unixTime(f[1])) {
+				if _, err := a.cleanup().Run(60*time.Second, "volume", "rm", "-f", f[0]); err == nil {
+					gone = append(gone, f[0])
+				}
+			}
 		}
 	}
 	return gone, nil

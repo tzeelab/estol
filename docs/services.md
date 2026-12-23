@@ -39,13 +39,13 @@ Rules that `check` and every other command enforce:
 | `postgres` | snapshot | the image's `postgres`, its data directory on a tmpfs filled from the golden image | `image` (`postgres:16-alpine`), `user` (`admin`), `password` (`admin`), `database` (`test-db`), `databases`, `init_sql_files`, `args`, `memory` (`768m`) |
 | `mysql` | snapshot | the image's `mysqld`, same scheme | `image` (`mysql:8.4`), `user` (`root`), `password` (`root`), `database` (`test`), `databases`, `init_sql_files`, `args`, `memory` (`512m`) |
 | `redis` | none | `redis-server --save "" --appendonly no`, tmpfs `/data`; ready when `redis-cli ping` answers | `image` (`redis:7-alpine`), `memory` (`128m`) |
-| `generic` | none | any image, started as it is | `image` (required), `ports`, `env`, `command` (arguments after the image: its CMD, the entrypoint is kept), `tmpfs`, `ready_port` or `ready_cmd`, `ready_timeout` (60 s), `memory` (`256m`) |
+| `generic` | none, or snapshot | any image, started as it is; with `snapshot`, its data directory on a tmpfs filled from a golden image | `image` (required), `ports`, `env`, `command` (arguments after the image: its CMD, the entrypoint is kept), `tmpfs`, `ready_port` or `ready_cmd`, `ready_timeout` (60 s), `memory` (`256m`), `snapshot` |
 
 Default `args` of `postgres`: `-c fsync=off -c synchronous_commit=off -c full_page_writes=off -c max_connections=200 -c max_wal_size=256MB -c listen_addresses=* -c shared_buffers=32MB`. Default `args` of `mysql`: `--skip-log-bin --performance-schema=OFF --loose-innodb-redo-log-capacity=8388608 --innodb-buffer-pool-size=33554432 --innodb-doublewrite=OFF --innodb-flush-log-at-trx-commit=0 --loose-mysqlx=OFF --max-connections=200`. `args` replace these defaults, they are not added to them.
 
 Every lease container also gets `--pids-limit 512` (128 for redis) and `--memory` from `memory`.
 
-A generic service starts empty and its data is gone with the lease. One that must start with data does not fit this kind.
+A generic service starts empty and its data is gone with the lease, unless the profile names its data directory with `snapshot` ([below](#generic-services-with-a-snapshot)).
 
 A generic service that must put its own published address in its configuration (Kafka's advertised listener) declares that port as `0`. estol then picks a free host port, publishes the container port on that same number (`-p 127.0.0.1:P:P`), and the service's `env`, `command` and `ready_cmd` can use `{self_host}` and `{self_<portname>_port}`. A different `{self_...}` name is an error at load; other braces, such as JSON in an argument, are left alone. The first port of a service is the one with the lowest number the profile gives, and `0` sorts first. Picked ports are checked free at the moment they are chosen, like the `ports` reserved for the agent. See `examples/kafka.json`.
 
@@ -78,20 +78,46 @@ During the golden build the placeholders of services without a snapshot, and all
 
 ## Golden images
 
-There is one set of images per profile state. Every snapshot service (postgres, mysql) gets an image `agentbed-golden/<profile>/<service>:<key12>`. The key hashes the snapshot services' settings, `migrate`, `env`, the contents of the files under `key_paths` and `init_sql_files`, and the ids of the snapshot services' base images (not the images of redis or generic services).
+There is one set of images per profile state. Every snapshot service (postgres, mysql, and generic services with `snapshot`) gets an image `agentbed-golden/<profile>/<service>:<key12>`. The key hashes the snapshot services' settings, `migrate`, `env`, the contents of the files under `key_paths` and `init_sql_files`, and the ids of the snapshot services' base images (not the images of redis or of generic services without `snapshot`).
 
-A set is one unit: estol finds it only when every tag exists, and builds the whole set otherwise. The build runs one container per snapshot service (memory limit 1 GiB, named `agentbed-build-<key12>-<service>`, label `agentbed.role=build` and an expiry 45 minutes ahead), all started together, so a `migrate` command sees every database at once. Then:
+A set is one unit: estol finds it only when every tag exists, and builds the whole set otherwise. The build runs one container per snapshot service (memory limit 1 GiB; for a generic service its own `memory`, named `agentbed-build-<key12>-<service>`, label `agentbed.role=build` and an expiry 45 minutes ahead), all started together, so a `migrate` command sees every database at once. Then:
 
 1. wait for each engine (up to 90 s), create `databases`, run `init_sql_files`;
 2. run each `migrate` command on the host in the repository directory, with the placeholder env (15 minutes at most). estol prints each command before it runs it;
 3. stop every container with a 60 s grace period and check each one: a data directory is committed only if the engine exited with code 0 and was not OOM-killed;
 4. `docker commit` with the labels `agentbed.role=golden`, `agentbed.golden`, `agentbed.profile`, `agentbed.service` and `agentbed.uid` (uid:gid of the engine's user, read from the container).
 
-The engine's data directory is moved to `/golden` (`PGDATA=/golden`, `mysqld --datadir=/golden`), a path for which the base image declares no `VOLUME`, so `docker commit` keeps it. A lease copies it onto a tmpfs owned by that uid:gid (`cp -a /golden/. DIR/ && exec postgres|mysqld ...`).
+The data directory of Postgres and MySQL is moved to `/golden` (`PGDATA=/golden`, `mysqld --datadir=/golden`), a path for which the base image declares no `VOLUME`, so `docker commit` keeps it. A lease copies it onto a tmpfs owned by that uid:gid (`cp -a /golden/. DIR/ && exec postgres|mysqld ...`).
 
 Postgres: `database` is created by the image, each of `databases` with `CREATE DATABASE`. Init files run through `psql -f -` with `ON_ERROR_STOP`.
 
 MySQL accounts: `root` always has the profile's `password` and may connect from any host (the official image's `root@%`). A `user` other than `root` is created with `ALL PRIVILEGES` on `database` and on each of `databases`. Databases are created at build with `CREATE DATABASE IF NOT EXISTS`. Init files run through the `mysql` client over TCP as root, in `database`, with `utf8mb4`, and stop at the first error. A MySQL service counts as ready when a TCP login runs `SELECT 1`: the image's temporary server during the first start has no TCP and no password, so it never passes that.
+
+### Generic services with a snapshot
+
+`snapshot` is the absolute path of the service's data directory in its image (MongoDB `/data/db`, Elasticsearch `/usr/share/elasticsearch/data`, Redis `/data`). Nothing else is new in the profile: the data is loaded by `migrate`, which is how the SQL services already get theirs, and `key_paths` names the fixture files, so a changed fixture builds a new image on the next `up`, `golden` or `reset`.
+
+The build of such a service:
+
+1. starts a container with the image's own entrypoint and the service's `env`, `command`, `tmpfs` and `memory`, with the data directory on a named volume (a tmpfs is gone when the container stops, and the data can only be copied from a service that has stopped), and waits for `ready_port` or `ready_cmd` for up to `ready_timeout`;
+2. runs the `migrate` commands on the host, as for SQL services. The placeholders of the service (`{mongo_port}`, `{es_port}`) point at this build container, so a client on the host can load it, or a throwaway container of the same image (`docker run -i --rm --network host mongo:7 mongosh --port "$MONGO_PORT" < fixtures/seed.js`);
+3. stops it with a 60 s grace period. The data is kept only if the service was not OOM-killed and exited 0, or 143 (SIGTERM): the Elasticsearch JVM exits 143 after its own clean shutdown, mongod and Redis exit 0. A process that dies of SIGTERM without cleaning up also exits 143, and this check cannot tell it apart;
+4. copies the volume to `/golden` in a container of the same image, run as root (`sh`, `cp`, `stat` and `du` must be in the image), reads the owner of the data directory, and commits that container. The build fails if the directory is empty (a wrong `snapshot` path, or a `migrate` that did not reach this service) or if the data is larger than the tmpfs of a lease (`memory` minus 192 MiB).
+
+A lease runs the image's own entrypoint and command (or `command`) as that owner after `cp -a /golden/. DIR/` has filled the tmpfs, so the entrypoint's step down from root does not run. An image whose service refuses to start as that user, or that needs root for something besides the data directory, does not fit.
+
+`estol reset ID [SERVICE...]` puts the services of a lease that have a golden image back to it: the container is removed and a new one started from the golden image with the same host ports, labels and expiry. Files under `key_paths` that changed since the lease was made are built into a new golden image first, so a reset also loads a changed fixture. It does not touch services without a golden image, and a service that is not running cannot be reset (its host ports were chosen by docker and are not known any more): use `down` and `up`. Postgres and MySQL can be reset too.
+
+For Elasticsearch use `"ready_cmd": ["curl", "-sf", "localhost:9200/_cluster/health?wait_for_status=yellow&timeout=1s"]`. With a plain `_cluster/health` the lease can be called ready before the restored indices are, and a count right after `up` or `reset` was seen to fail once.
+
+Measured with `bench/services_snapshot.sh 3` (the MongoDB and Elasticsearch profiles of the section "Plain docker against estol", the 400000 and 25000 documents of "Loading data into a lease"; wall time of the estol command, n=3 and a warm-up, median [min..max], 2026-12-23):
+
+| | golden build, first use | `estol up`, data is there | `estol reset`, same port |
+|---|---|---|---|
+| MongoDB 7, 332 MiB in `/data/db` | 6.40 s [6.27..6.60] | 0.93 s [0.85..0.93] | 1.03 s [1.00..1.05] |
+| Elasticsearch 8.17, 2 MiB | 11.05 s [10.91..11.09] | 6.63 s [6.62..6.64] | 6.75 s [6.70..7.83] |
+
+The 332 MiB of MongoDB are the whole directory (journal and WiredTiger files), not the 68 MiB of data and indexes of the same data. An empty MongoDB lease took 0.75 s in the same VM, so the data adds about 0.2 s. Elasticsearch gains little from the snapshot: the JVM start (about 6.5 s) is the same with or without data, and the saving is the load, about 2 to 3 s here; a reset of Elasticsearch is a restart, not a faster restore. Each run counted the documents after `up` and after `reset` and compared the host port: no wrong count, no changed port.
 
 Every path an image declares as `VOLUME` gets a tmpfs unless the profile or the engine already mounts one there, so no lease creates an anonymous volume. Containers are also removed with `rm -f -v`. The tmpfs of a data directory is the service's `memory` minus 192 MiB (at least 128 MiB). It counts against the container's memory limit together with what the service itself uses, so a generic service that loads much data may need a higher `memory` (MongoDB: see "Loading data into a lease" below).
 
@@ -163,7 +189,7 @@ For a service that starts empty, `estol up` is not faster than `docker run`. Aga
 
 ### Loading data into a lease
 
-The generic services above start empty. `bench/services_seed.sh 3` (n=3 and a warm-up, one container at a time) loads data into a lease and compares the cost with a container that starts with that data. The data sizes are chosen in the script and are not those of a real test suite. MongoDB: 20 collections of 20000 documents with 3 indexes each (`SCALE=1`), loaded with `mongosh` inside the container; `SCALE=5` is 100000 documents per collection. Elasticsearch: 5 indexes, each with a mapping and 5000 documents (`SCALE=1`), loaded with `_bulk` from the host; `SCALE=5` is 25000 per index. The 2000000-document row is `SCALE=5 MONGO_MEM_MIB=2048 SVCS=mongo bench/services_seed.sh 3`. "Restore" is an emulation made by the script, not an estol feature and not a lease: the seeded data directory is copied into an image once, and a plain `docker run` container whose tmpfs data directory is filled from that image with `cp -a /golden/. DIR/` (the scheme the golden images of Postgres and MySQL use) is timed until it is ready and until a query returns the seeded count of one collection or index. The empty lease and the load go through `estol up`, the restore through `docker run`, so "saved" (up and load, minus restore with data) includes the gap of the previous section: taken out, the savings are about 0.1 s (MongoDB) and 0.3 s (Elasticsearch) smaller. The one-off build of that image took 6.0 s (MongoDB, `SCALE=1`), 17.8 s (MongoDB, `SCALE=5`) and 12.2 to 12.5 s (Elasticsearch).
+The generic services above start empty. `bench/services_seed.sh 3` (n=3 and a warm-up, one container at a time) loads data into a lease and compares the cost with a container that starts with that data. The data sizes are chosen in the script and are not those of a real test suite. MongoDB: 20 collections of 20000 documents with 3 indexes each (`SCALE=1`), loaded with `mongosh` inside the container; `SCALE=5` is 100000 documents per collection. Elasticsearch: 5 indexes, each with a mapping and 5000 documents (`SCALE=1`), loaded with `_bulk` from the host; `SCALE=5` is 25000 per index. The 2000000-document row is `SCALE=5 MONGO_MEM_MIB=2048 SVCS=mongo bench/services_seed.sh 3`. "Restore" is an emulation made by the script, not a lease (estol has its own since: [Generic services with a snapshot](#generic-services-with-a-snapshot), measured in that section): the seeded data directory is copied into an image once, and a plain `docker run` container whose tmpfs data directory is filled from that image with `cp -a /golden/. DIR/` (the scheme the golden images of Postgres and MySQL use) is timed until it is ready and until a query returns the seeded count of one collection or index. The empty lease and the load go through `estol up`, the restore through `docker run`, so "saved" (up and load, minus restore with data) includes the gap of the previous section: taken out, the savings are about 0.1 s (MongoDB) and 0.3 s (Elasticsearch) smaller. The one-off build of that image took 6.0 s (MongoDB, `SCALE=1`), 17.8 s (MongoDB, `SCALE=5`) and 12.2 to 12.5 s (Elasticsearch).
 
 | data | empty lease up | load | up and load | restore, ready | restore, with data | saved, computed from the medians |
 |---|---|---|---|---|---|---|
@@ -179,7 +205,7 @@ With `memory: 1g` (the value of the MongoDB profile above; the default of a gene
 ## Limits
 
 - MariaDB and other MySQL-compatible images, MySQL 8.0 and 9, and Postgres 18 images (another data directory layout) are untested. The `loose-` prefix on some MySQL defaults makes a server that lacks the option (before 8.0.30) ignore it instead of stopping; MySQL 8.0 is still untested, so do not rely on it.
-- There is no snapshot for generic services (MongoDB, ClickHouse, Kafka and the like start empty). Topics, indexes and documents are created by the tests. `migrate` commands run only during the golden build, when generic services do not exist yet, so they cannot seed them. There is no hook that runs after a generic service is ready.
+- A generic service has a snapshot only when the profile gives `snapshot`; without it MongoDB, ClickHouse, Kafka and the like start empty and the tests create their topics, indexes and documents. Snapshots were run against MongoDB 7 and Elasticsearch 8.17 (and Redis in the Docker test); other images are untested. There is no hook that runs inside a lease after its service is ready: seeding happens in the golden build, and `reset` puts that data back.
 - No ordering between services, and no services shared between leases.
 - Per-service tuning goes only through `args` (SQL kinds) and `env`, `command` and `tmpfs` (generic).
 - `estol check` does not start containers: it checks the profile and prints sample values, not whether an image starts.

@@ -646,7 +646,7 @@ func cmdGolden(args []string) int {
 		return fail(err)
 	}
 	if len(tags) == 0 {
-		fmt.Fprintln(os.Stderr, "estol: this profile has no postgres or mysql service, so there is no golden image")
+		fmt.Fprintln(os.Stderr, "estol: this profile has no service with a golden image (postgres, mysql, or generic with snapshot)")
 		return 0
 	}
 	names := make([]string, 0, len(tags))

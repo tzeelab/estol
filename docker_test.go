@@ -863,3 +863,25 @@ func TestDockerGenericSnapshotOfAnEmptyDirectory(t *testing.T) {
 		t.Errorf("%d leases left", n)
 	}
 }
+
+// A generic snapshot build keeps its data on a named volume. One that a crashed build left is removed once it has expired;
+// one that is still within its time is left alone.
+func TestDockerReapRemovesExpiredBuildVolumes(t *testing.T) {
+	a := testApp(t, 1)
+	old, fresh := fmt.Sprintf("agentbed-build-test-old-%d", os.Getpid()), fmt.Sprintf("agentbed-build-test-new-%d", os.Getpid())
+	t.Cleanup(func() { a.D.Run(30*time.Second, "volume", "rm", "-f", old, fresh) })
+	for name, exp := range map[string]time.Time{old: time.Now().Add(-time.Minute), fresh: time.Now().Add(time.Hour)} {
+		if _, err := a.D.Run(30*time.Second, "volume", "create", "--label", lRole+"=build", "--label", lExpires+"="+strconv.FormatInt(exp.Unix(), 10), name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := a.Reap(time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.D.Run(30*time.Second, "volume", "inspect", old); err == nil {
+		t.Error("the expired build volume must be removed")
+	}
+	if _, err := a.D.Run(30*time.Second, "volume", "inspect", fresh); err != nil {
+		t.Errorf("a build volume within its time must stay: %v", err)
+	}
+}
