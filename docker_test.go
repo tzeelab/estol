@@ -1,0 +1,753 @@
+//go:build docker
+
+package main
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// Real docker, real containers. Run: go test -tags docker -count=1 -timeout 15m ./...
+// Every lease made here has the profile name "selftest"; the tests count and remove only those, so they can run on a
+// daemon that other agents use (the capacity test sets the limit to what is already there plus its own).
+
+func testApp(t *testing.T, extra int) *App {
+	t.Helper()
+	if Env("CONTEXT") != "" && Env("DOCKER_HOST") != "" {
+		t.Fatal("set ESTOL_CONTEXT or ESTOL_DOCKER_HOST, not both")
+	}
+	// the user's config file must not redirect the binaries these tests start: an explicit file that selects nothing
+	cfg := filepath.Join(t.TempDir(), "off.json")
+	if err := os.WriteFile(cfg, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ESTOL_CONFIG", cfg)
+	a := &App{D: Docker{Context: Env("CONTEXT"), Host: Env("DOCKER_HOST")}, State: t.TempDir(), Log: io.Discard}
+	if _, err := a.D.Run(30*time.Second, "info"); err != nil {
+		t.Skip("docker not reachable:", err)
+	}
+	ls, _, _ := a.List()
+	a.MaxLeases = len(ls) + extra
+	t.Cleanup(func() { // nothing of ours may survive the test
+		ls, _, _ := a.List()
+		for _, l := range ls {
+			if l.Profile == "selftest" {
+				a.Down(l.ID)
+			}
+		}
+	})
+	return a
+}
+
+func mine(a *App) (out []Lease) {
+	ls, _, _ := a.List()
+	for _, l := range ls {
+		if l.Profile == "selftest" {
+			out = append(out, l)
+		}
+	}
+	return
+}
+
+// selftestRepo writes a tiny repo (profile + init.sql) into a temp dir and returns the loaded profile and the dir.
+func selftestRepo(t *testing.T, mod func(*string)) (Profile, string) {
+	t.Helper()
+	repo := t.TempDir()
+	sql, _ := os.ReadFile("testdata/init.sql")
+	prof, _ := os.ReadFile("testdata/profile.json")
+	body := string(prof)
+	if mod != nil {
+		mod(&body)
+	}
+	for name, b := range map[string]string{"testdata/init.sql": string(sql), ".estol.json": body} {
+		os.MkdirAll(filepath.Dir(filepath.Join(repo, name)), 0o755)
+		if err := os.WriteFile(filepath.Join(repo, name), []byte(b), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p, root, err := LoadProfile("", repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p, root
+}
+
+func psql(t *testing.T, a *App, name, db, sql string) string {
+	t.Helper()
+	out, err := a.D.Run(30*time.Second, "exec", "-e", "PGPASSWORD=admin", name, "psql", "-h", "127.0.0.1", "-U", "admin", "-d", db, "-Atc", sql)
+	if err != nil {
+		t.Fatalf("psql %q on %s: %v", sql, name, err)
+	}
+	return out
+}
+
+func TestDockerParallelIsolation(t *testing.T) {
+	a := testApp(t, 12)
+	p, repo := selftestRepo(t, nil)
+	t0 := time.Now()
+	tags, err := a.EnsureGolden(p, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("golden %v ready in %.1fs (build or cache hit)", tags, time.Since(t0).Seconds())
+	t1 := time.Now()
+	if tags2, _ := a.EnsureGolden(p, repo); fmt.Sprint(tags2) != fmt.Sprint(tags) || time.Since(t1) > 3*time.Second {
+		t.Fatalf("second EnsureGolden must be a cache hit: %v in %s", tags2, time.Since(t1))
+	}
+
+	const n = 6
+	res := make([]*Result, n)
+	errs := make([]error, n)
+	times := make([]time.Duration, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			s := time.Now()
+			res[i], errs[i] = a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: time.Hour, OwnerPID: os.Getpid()})
+			times[i] = time.Since(s)
+		}(i)
+	}
+	wg.Wait()
+	for i, e := range errs {
+		if e != nil {
+			t.Fatalf("lease %d: %v", i, e)
+		}
+	}
+	ports := map[int]string{}
+	for i, r := range res {
+		t.Logf("lease %s up in %.2fs pg=%d redis=%d ports=%v", r.ID, times[i].Seconds(), r.PGPort, r.Redis, r.Ports)
+		for _, q := range append([]int{r.PGPort, r.Redis}, r.Ports...) {
+			if prev, dup := ports[q]; dup {
+				t.Fatalf("port %d given to both %s and %s", q, prev, r.ID)
+			}
+			ports[q] = r.ID
+		}
+		if r.Env["PG__PORT"] != fmt.Sprint(r.PGPort) || r.Env["SERVER__HTTP__PORT"] != fmt.Sprint(r.Ports[0]) || r.Env["REDIS__ADDR"] != fmt.Sprintf("127.0.0.1:%d", r.Redis) {
+			t.Fatalf("env not wired to the lease: %v", r.Env)
+		}
+	}
+	// every lease starts from the golden data, and what one writes the others never see
+	for i, r := range res {
+		pg := "agentbed-" + r.ID + "-pg"
+		if got := psql(t, a, pg, "test-db", "select count(*) from marker"); got != "1" {
+			t.Fatalf("lease %s: golden row missing, count=%s", r.ID, got)
+		}
+		if got := psql(t, a, pg, "test-db-e2e", "select 1"); got != "1" {
+			t.Fatalf("extra database missing")
+		}
+		psql(t, a, pg, "test-db", fmt.Sprintf("insert into marker(who) values ('agent-%d')", i))
+		if _, err := a.D.Run(30*time.Second, "exec", "agentbed-"+r.ID+"-redis", "redis-cli", "set", "who", fmt.Sprint(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, r := range res {
+		pg := "agentbed-" + r.ID + "-pg"
+		if got := psql(t, a, pg, "test-db", "select string_agg(who, ',' order by id) from marker"); got != fmt.Sprintf("golden,agent-%d", i) {
+			t.Fatalf("lease %s sees %q: not isolated", r.ID, got)
+		}
+		if got, _ := a.D.Run(30*time.Second, "exec", "agentbed-"+r.ID+"-redis", "redis-cli", "get", "who"); got != fmt.Sprint(i) {
+			t.Fatalf("redis of %s holds %q", r.ID, got)
+		}
+		// no anonymous volume: every mount is tmpfs
+		mt, _ := a.D.Run(30*time.Second, "inspect", "--format", `{{range .Mounts}}{{.Type}} {{end}}`, "agentbed-"+r.ID+"-pg", "agentbed-"+r.ID+"-redis")
+		if strings.Contains(mt, "volume") || strings.Contains(mt, "bind") {
+			t.Fatalf("lease %s has a volume or bind mount: %q", r.ID, mt)
+		}
+	}
+	ls := mine(a)
+	if len(ls) != n {
+		t.Fatalf("ls shows %d selftest leases, want %d", len(ls), n)
+	}
+	for _, l := range ls {
+		if l.Port("pg") == 0 || l.Port("redis") == 0 || len(l.Ports) != 2 || l.OwnerPID != os.Getpid() || l.state() != "running" {
+			t.Fatalf("ls entry incomplete: %+v", l)
+		}
+	}
+	for _, r := range res {
+		if err := a.Down(r.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.Down(r.ID); err != errNoLease {
+			t.Fatalf("a second down must say there was nothing to remove, got %v", err)
+		}
+	}
+	if left := mine(a); len(left) != 0 {
+		t.Fatalf("leases left behind: %+v", left)
+	}
+	if left, _ := a.D.Run(30*time.Second, "ps", "-aq", "--filter", "name=agentbed-"+res[0].ID+"-"); left != "" {
+		t.Fatalf("containers of a removed lease are still there: %s", left)
+	}
+}
+
+func TestDockerCapacityWaitAndReap(t *testing.T) {
+	a := testApp(t, 2)
+	p, repo := selftestRepo(t, nil)
+	mk := func(ttl time.Duration, owner int) *Result {
+		r, err := a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: ttl, OwnerPID: owner})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	short, long := mk(3*time.Second, 0), mk(time.Hour, os.Getpid())
+	if _, err := a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: time.Hour}); err == nil || !strings.Contains(err.Error(), "no capacity") {
+		t.Fatalf("a lease over the limit must be refused with a capacity error, got %v", err)
+	}
+	// a waiter reaps while it waits: the 3 s lease expires, the waiter must get its slot without anyone calling gc
+	t0 := time.Now()
+	waited, err := a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: time.Hour, Wait: 30 * time.Second})
+	if err != nil {
+		t.Fatalf("waiter: %v", err)
+	}
+	if d := time.Since(t0); d < 2*time.Second {
+		t.Fatalf("waiter got a slot after %s, before the lease could expire", d)
+	}
+	if l, _ := a.Find(short.ID); l != nil {
+		t.Fatal("the expired lease is still there")
+	}
+	a.Down(long.ID)
+	// a live owner keeps its lease past the TTL; a dead owner's expired lease goes
+	quick, err := a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: 1, OwnerPID: os.Getpid()}) // a 1 ns TTL: expired at once
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Reap(time.Now())
+	if l, _ := a.Find(quick.ID); l == nil {
+		t.Fatal("a lease whose owner is alive must outlive its TTL")
+	}
+	a.Down(quick.ID)
+	orphan, err := a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: 1, OwnerPID: deadPID(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Reap(time.Now())
+	if l, _ := a.Find(orphan.ID); l != nil {
+		t.Fatal("an expired lease whose owner is dead must be reaped")
+	}
+	a.Down(waited.ID)
+}
+
+func deadPID(t *testing.T) int {
+	c := exec.Command("true")
+	if err := c.Run(); err != nil {
+		t.Fatal(err)
+	}
+	return c.Process.Pid // reaped: no such process now
+}
+
+func TestDockerDebianImageOwner(t *testing.T) {
+	a := testApp(t, 2)
+	if !a.D.ImageExists("postgres:16") {
+		t.Skip("postgres:16 (Debian, uid 999) not present locally")
+	}
+	p, repo := selftestRepo(t, func(b *string) {
+		*b = strings.Replace(*b, `"name": "selftest",`, `"name": "selftest", "pg_image": "postgres:16",`, 1)
+	})
+	r, err := a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: time.Hour})
+	if err != nil {
+		t.Fatalf("a Debian postgres image (postgres uid is not 70) must work: %v", err)
+	}
+	if got := psql(t, a, "agentbed-"+r.ID+"-pg", "test-db", "select count(*) from marker"); got != "1" {
+		t.Fatalf("count %s", got)
+	}
+	a.Down(r.ID)
+}
+
+func buildBin(t *testing.T) string {
+	bin := filepath.Join(t.TempDir(), "estol")
+	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build: %v\n%s", err, out)
+	}
+	return bin
+}
+
+func TestDockerRunCommandEnvNestingAndCleanup(t *testing.T) {
+	bin := buildBin(t)
+	a := testApp(t, 12)
+	_, repo := selftestRepo(t, nil) // the profile is found from the repo dir upwards: no --profile
+	run := func(args ...string) (string, int) {
+		c := exec.Command(bin, append([]string{"run"}, args...)...)
+		c.Dir = repo
+		c.Env = append(append(os.Environ(), daemonEnv(a)...), "ESTOL_STATE="+t.TempDir())
+		out, err := c.CombinedOutput()
+		code := 0
+		if ee, ok := err.(*exec.ExitError); ok {
+			code = ee.ExitCode()
+		}
+		return string(out), code
+	}
+	out, code := run("--", "sh", "-c", `echo "LEASE:$ESTOL_LEASE PG:$PG__PORT HTTP:$SERVER__HTTP__PORT"; exit 7`)
+	if code != 7 {
+		t.Fatalf("the command's exit code (7) must come through: %d %q", code, out)
+	}
+	var lease, pgPort string
+	if _, err := fmt.Sscanf(strings.TrimSpace(lastLine(out, "LEASE:")), "LEASE:%8s PG:%s", &lease, &pgPort); err != nil || len(lease) != 8 || pgPort == "" {
+		t.Fatalf("the command must see its lease and port: %q (%v)", out, err)
+	}
+	// nested: the inner run prints the same lease id and does not make a second lease
+	inner := `"` + bin + `" run -- sh -c 'echo "INNER:$ESTOL_LEASE"'; estol_n=$(docker ps -a --filter label=agentbed.profile=selftest --filter label=agentbed.v2.service=pg -q | wc -l | tr -d " "); echo "OUTER:$ESTOL_LEASE COUNT:$estol_n"`
+	out, code = run("--", "sh", "-c", inner)
+	var innerID, outerID string
+	var count int
+	fmt.Sscanf(lastLine(out, "INNER:"), "INNER:%s", &innerID)
+	fmt.Sscanf(lastLine(out, "OUTER:"), "OUTER:%s COUNT:%d", &outerID, &count)
+	if code != 0 || innerID == "" || innerID != outerID || count != 1 {
+		t.Fatalf("nested run must reuse the lease (inner %q outer %q, %d leases): code %d out %q", innerID, outerID, count, code, out)
+	}
+	// the old names still work: AGENTBED_LEASE is given to the command next to ESTOL_LEASE, and a stale one (from an old
+	// `eval $(agentbed up)`) is not trusted
+	c := exec.Command(bin, "run", "--", "sh", "-c", `echo "GOT:$AGENTBED_LEASE OLD=$ESTOL_LEASE"`)
+	c.Dir = repo
+	c.Env = append(append(os.Environ(), daemonEnv(a)...), "AGENTBED_LEASE=deadbeef", "ESTOL_STATE="+t.TempDir())
+	b, _ := c.CombinedOutput()
+	if strings.Contains(string(b), "GOT:deadbeef") || !strings.Contains(string(b), "making a new one") {
+		t.Fatalf("a dead AGENTBED_LEASE must be replaced: %q", b)
+	}
+	var oldName, newName string
+	fmt.Sscanf(lastLine(string(b), "GOT:"), "GOT:%s OLD=%s", &oldName, &newName)
+	if oldName == "" || oldName != newName {
+		t.Fatalf("AGENTBED_LEASE and ESTOL_LEASE must be the same lease: %q %q", oldName, newName)
+	}
+	if left := mine(a); len(left) != 0 {
+		t.Fatalf("run left leases behind: %+v", left)
+	}
+	// SIGINT and SIGTERM during the command still release the lease and the command is stopped
+	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM} {
+		c := exec.Command(bin, "run", "--", "sleep", "60")
+		c.Dir = repo
+		c.Env = append(append(os.Environ(), daemonEnv(a)...), "ESTOL_STATE="+t.TempDir())
+		if err := c.Start(); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, 60*time.Second, func() bool {
+			ls := mine(a)
+			return len(ls) == 1 && ls[0].state() == "running"
+		})
+		time.Sleep(500 * time.Millisecond) // let the command start
+		c.Process.Signal(sig)
+		done := make(chan error, 1)
+		go func() { done <- c.Wait() }()
+		select {
+		case <-done:
+		case <-time.After(30 * time.Second):
+			c.Process.Kill()
+			t.Fatalf("%v: estol run did not exit", sig)
+		}
+		if left := mine(a); len(left) != 0 {
+			t.Fatalf("%v left lease %s behind", sig, left[0].ID)
+		}
+	}
+	// a signal while a lease is being made (here: waiting for capacity) stops the wait and leaves nothing
+	a2 := testApp(t, 1)
+	hold, err := a2.Up(UpOpts{Profile: mustProfile(t, repo), RepoDir: repo, TTL: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c = exec.Command(bin, "run", "--wait", "5m", "--", "echo", "should not run")
+	c.Dir = repo
+	c.Env = append(append(os.Environ(), daemonEnv(a2)...), "ESTOL_STATE="+t.TempDir(), fmt.Sprintf("ESTOL_MAX=%d", len(allLeases(a2))))
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(3 * time.Second)
+	c.Process.Signal(syscall.SIGTERM)
+	done := make(chan error, 1)
+	go func() { done <- c.Wait() }()
+	select {
+	case err := <-done:
+		if ee, ok := err.(*exec.ExitError); !ok || ee.ExitCode() != 128+int(syscall.SIGTERM) {
+			t.Fatalf("an interrupted wait must exit 143, got %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		c.Process.Kill()
+		t.Fatal("a SIGTERM during the capacity wait was swallowed")
+	}
+	a2.Down(hold.ID)
+}
+
+func mustProfile(t *testing.T, repo string) Profile {
+	p, _, err := LoadProfile("", repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func allLeases(a *App) []Lease { ls, _, _ := a.List(); return ls }
+
+func lastLine(out, prefix string) string {
+	r := ""
+	for _, l := range strings.Split(out, "\n") {
+		if strings.HasPrefix(l, prefix) {
+			r = l
+		}
+	}
+	return r
+}
+
+func waitFor(t *testing.T, d time.Duration, f func() bool) {
+	t.Helper()
+	for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
+		if f() {
+			return
+		}
+	}
+	t.Fatal("condition not met in time")
+}
+
+func gone(t *testing.T, pattern string) {
+	t.Helper()
+	for i := 0; i < 30; i++ {
+		if out, _ := exec.Command("pgrep", "-f", pattern).Output(); len(out) == 0 {
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	out, _ := exec.Command("sh", "-c", "ps -o pid,ppid,pgid,stat,command -p $(pgrep -f '"+pattern+"' | tr '\\n' ,)").CombinedOutput()
+	exec.Command("pkill", "-f", pattern).Run()
+	t.Fatalf("process %q survived:\n%s", pattern, out)
+}
+
+func TestDockerRunProcessTreeAndLostLease(t *testing.T) {
+	bin := buildBin(t)
+	a := testApp(t, 12)
+	_, repo := selftestRepo(t, nil)
+	cmd := func(args ...string) *exec.Cmd {
+		c := exec.Command(bin, append([]string{"run", "--"}, args...)...)
+		c.Dir = repo
+		c.Env = append(append(os.Environ(), daemonEnv(a)...), "ESTOL_STATE="+t.TempDir())
+		return c
+	}
+	// TERM to estol alone must reach a pipeline in the command (sh -c 'a | b'), not only the shell
+	c := cmd("sh", "-c", "sleep 61 | cat")
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 60*time.Second, func() bool { ls := mine(a); return len(ls) == 1 && ls[0].state() == "running" })
+	waitFor(t, 10*time.Second, func() bool { out, _ := exec.Command("pgrep", "-f", "^sleep 61$").Output(); return len(out) > 0 })
+	c.Process.Signal(syscall.SIGTERM)
+	c.Wait()
+	gone(t, "^sleep 61$")
+	if left := mine(a); len(left) != 0 {
+		t.Fatalf("lease left behind: %+v", left)
+	}
+	// what the command leaves running in the background dies with it
+	if out, err := cmd("sh", "-c", "sleep 62 & exit 0").CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	gone(t, "^sleep 62$")
+	// a lease that dies under a failing command is reported, and the command's exit code stays
+	out, err := cmd("sh", "-c", `docker rm -f agentbed-$ESTOL_LEASE-redis >/dev/null; exit 3`).CombinedOutput()
+	if ee, ok := err.(*exec.ExitError); !ok || ee.ExitCode() != 3 || !strings.Contains(string(out), "LOST") {
+		t.Fatalf("want exit 3 and a LOST note: %v %q", err, out)
+	}
+	if left := mine(a); len(left) != 0 {
+		t.Fatalf("lease left behind: %+v", left)
+	}
+}
+
+// daemonEnv points the docker CLI inside a test's command at the same daemon the test talks to (the command may call docker).
+func daemonEnv(a *App) []string {
+	switch {
+	case a.D.Host != "":
+		return []string{"DOCKER_HOST=" + a.D.Host}
+	case a.D.Context != "":
+		return []string{"DOCKER_CONTEXT=" + a.D.Context}
+	}
+	return nil
+}
+
+// reposWith writes a repo with the given profile and the testdata files into a temp dir.
+func repoWith(t *testing.T, profile string) (Profile, string) {
+	t.Helper()
+	repo := t.TempDir()
+	for _, name := range []string{"init.sql", "mysql_init.sql"} {
+		b, err := os.ReadFile("testdata/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		os.MkdirAll(filepath.Join(repo, "testdata"), 0o755)
+		if err := os.WriteFile(filepath.Join(repo, "testdata", name), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// a new golden key every run: the migrate command must run, not be skipped by a cache hit from the last run
+	os.WriteFile(filepath.Join(repo, "testdata", "nonce"), []byte(fmt.Sprint(time.Now().UnixNano())), 0o644)
+	if err := os.WriteFile(filepath.Join(repo, ".estol.json"), []byte(profile), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p, root, err := LoadProfile("", repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p, root
+}
+
+func mysqlOut(t *testing.T, a *App, name, db, sql string) string {
+	t.Helper()
+	out, err := a.D.Run(30*time.Second, "exec", "-e", "MYSQL_PWD=root", name, "mysql", "--protocol=tcp", "-h127.0.0.1", "-uroot", "-N", "-B", "--database="+db, "-e", sql)
+	if err != nil {
+		t.Fatalf("mysql %q on %s: %v", sql, name, err)
+	}
+	return out
+}
+
+// A profile with a MySQL, a Postgres and a generic service (memcached): both SQL services get a golden image in one
+// build, the migrate command sees both and nothing else, every lease is isolated, nothing uses a disk volume.
+func TestDockerMySQLPostgresAndGenericService(t *testing.T) {
+	a := testApp(t, 4)
+	for _, img := range []string{"mysql:8.4", "memcached:alpine", "postgres:16-alpine"} {
+		if !a.D.ImageExists(img) {
+			t.Skipf("%s is not present: %s", img, a.D.PullHint(img))
+		}
+	}
+	p, repo := repoWith(t, `{"name":"selftest","ports":1,"services":{
+		"db":{"kind":"mysql","database":"app","databases":["app_e2e"],"init_sql_files":["testdata/mysql_init.sql"]},
+		"pg":{"kind":"postgres","init_sql_files":["testdata/init.sql"]},
+		"cache":{"kind":"generic","image":"memcached:alpine","ports":{"mc":11211},"command":["-m","16"]}},
+		"migrate":[["sh","-c","test -n \"$DB_PORT\" && test -n \"$PG_PORT\" && test -z \"$CACHE_ADDR\" && test -z \"$P0\" && echo ok > migrated.txt"]],
+		"key_paths":["testdata"],
+		"env":{"DB_PORT":"{db_port}","DB_DSN":"{db_dsn}","PG_PORT":"{pg_port}","CACHE_ADDR":"{cache_addr}","P0":"{port0}"}}`)
+	tags, err := a.EnsureGolden(p, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tags) != 2 || tags["db"] == "" || tags["pg"] == "" {
+		t.Fatalf("two snapshot services, two golden images: %v", tags)
+	}
+	if b, _ := os.ReadFile(filepath.Join(repo, "migrated.txt")); strings.TrimSpace(string(b)) != "ok" {
+		t.Fatalf("the migrate command must see the snapshot services and nothing else (file: %q)", b)
+	}
+	res := make([]*Result, 2)
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	for i := range res {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			res[i], errs[i] = a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: time.Hour, OwnerPID: os.Getpid()})
+		}(i)
+	}
+	wg.Wait()
+	for i, e := range errs {
+		if e != nil {
+			t.Fatalf("lease %d: %v", i, e)
+		}
+	}
+	for i, r := range res {
+		db, pg := "agentbed-"+r.ID+"-db", "agentbed-"+r.ID+"-pg"
+		svc := r.Services
+		if svc["db"].Kind != "mysql" || svc["cache"].Ports["mc"] == 0 || svc["db"].Port == 0 || r.PGPort != svc["pg"].Port || r.Redis != 0 {
+			t.Fatalf("result: %+v", r)
+		}
+		if r.Env["DB_DSN"] != fmt.Sprintf("root:root@tcp(127.0.0.1:%d)/app", svc["db"].Port) || r.Env["CACHE_ADDR"] != svc["cache"].Addr || r.Env["ESTOL_CACHE_MC_PORT"] == "" || r.Env["AGENTBED_CACHE_MC_PORT"] != r.Env["ESTOL_CACHE_MC_PORT"] {
+			t.Fatalf("env: %v", r.Env)
+		}
+		if got := mysqlOut(t, a, db, "app", "select count(*) from marker"); got != "1" {
+			t.Fatalf("mysql golden row missing: %s", got)
+		}
+		if got := mysqlOut(t, a, db, "app_e2e", "select 1"); got != "1" {
+			t.Fatalf("extra mysql database missing: %s", got)
+		}
+		if got := psql(t, a, pg, "test-db", "select count(*) from marker"); got != "1" {
+			t.Fatalf("postgres golden row missing: %s", got)
+		}
+		if !tcpReady(fmt.Sprintf("127.0.0.1:%d", svc["db"].Port)) || !tcpReady(svc["cache"].Addr) {
+			t.Fatalf("the published ports do not answer from the host: %+v", svc)
+		}
+		mysqlOut(t, a, db, "app", fmt.Sprintf("insert into marker(who) values ('agent-%d')", i))
+		// another client than the one inside the container: a connection from the container's own address, not loopback
+		ip, _ := a.D.Run(30*time.Second, "inspect", "--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", db)
+		if out, err := a.D.Run(30*time.Second, "exec", "-e", "MYSQL_PWD=root", db, "mysql", "-h"+ip, "-uroot", "-N", "-B", "-e", "select 1"); ip == "" || err != nil || out != "1" {
+			t.Fatalf("mysql must accept root from a non-loopback address (%q): %q %v", ip, out, err)
+		}
+		mt, _ := a.D.Run(30*time.Second, "inspect", "--format", `{{range .Mounts}}{{.Type}} {{end}}`, db, pg, "agentbed-"+r.ID+"-cache")
+		if strings.Contains(mt, "volume") || strings.Contains(mt, "bind") {
+			t.Fatalf("lease %s has a volume or bind mount: %q", r.ID, mt)
+		}
+	}
+	for i, r := range res {
+		if got := mysqlOut(t, a, "agentbed-"+r.ID+"-db", "app", "select group_concat(who order by id) from marker"); got != fmt.Sprintf("golden,agent-%d", i) {
+			t.Fatalf("lease %s sees %q: not isolated", r.ID, got)
+		}
+	}
+	ls := mine(a)
+	if len(ls) != 2 {
+		t.Fatalf("ls: %+v", ls)
+	}
+	for _, l := range ls {
+		if l.Port("db") == 0 || l.Port("pg") == 0 || l.Port("cache") == 0 || l.state() != "running" || len(l.Want) != 3 {
+			t.Fatalf("ls entry: %+v", l)
+		}
+	}
+	// a service that dies makes the lease lost, named in the reason
+	a.D.Run(30*time.Second, "kill", "agentbed-"+res[0].ID+"-cache")
+	l, _ := a.Find(res[0].ID)
+	if r := lostReason(l); !strings.Contains(r, "cache is exited") {
+		t.Fatalf("lost reason: %q", r)
+	}
+	for _, r := range res {
+		if err := a.Down(r.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if left := mine(a); len(left) != 0 {
+		t.Fatalf("leases left: %+v", left)
+	}
+}
+
+// A generic service that never listens fails the lease with a message that names it, and nothing stays behind.
+func TestDockerGenericServiceThatNeverStarts(t *testing.T) {
+	a := testApp(t, 2)
+	if !a.D.ImageExists("redis:7-alpine") {
+		t.Skip("redis:7-alpine is not present")
+	}
+	p, repo := repoWith(t, `{"name":"selftest","services":{"sleeper":{"kind":"generic","image":"redis:7-alpine","ports":{"x":9999},"command":["sleep","300"],"ready_timeout":3}}}`)
+	_, err := a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: time.Hour})
+	if err == nil || !strings.Contains(err.Error(), "service sleeper") || !strings.Contains(err.Error(), "not ready after 3s") {
+		t.Fatalf("want an error naming the service and the timeout, got %v", err)
+	}
+	if left := mine(a); len(left) != 0 {
+		t.Fatalf("a failed lease must leave nothing: %+v", left)
+	}
+}
+
+// Kafka puts its own address in its metadata, so it must know the port it is published on: the profile asks estol to
+// pick that port ("main": 0) and uses {self_main_port}. The client runs in a container on the VM's network and uses only
+// the published address, which works only if the advertised address is right.
+func TestDockerKafkaAdvertisesItsPublishedPort(t *testing.T) {
+	const img = "apache/kafka:3.9.0"
+	a := testApp(t, 3)
+	if !a.D.ImageExists(img) {
+		t.Skipf("%s is not present: %s", img, a.D.PullHint(img))
+	}
+	p, repo := repoWith(t, `{"name":"selftest","services":{"kafka":{"kind":"generic","image":"`+img+`","memory":"1g","ports":{"main":0},"ready_timeout":120,
+		"env":{"KAFKA_NODE_ID":"1","KAFKA_PROCESS_ROLES":"broker,controller","KAFKA_LISTENERS":"PLAINTEXT://:{self_main_port},CONTROLLER://:9093",
+			"KAFKA_ADVERTISED_LISTENERS":"PLAINTEXT://{self_host}:{self_main_port}","KAFKA_CONTROLLER_LISTENER_NAMES":"CONTROLLER",
+			"KAFKA_LISTENER_SECURITY_PROTOCOL_MAP":"CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT","KAFKA_CONTROLLER_QUORUM_VOTERS":"1@localhost:9093",
+			"KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR":"1","KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR":"1","KAFKA_TRANSACTION_STATE_LOG_MIN_ISR":"1",
+			"KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS":"0","KAFKA_HEAP_OPTS":"-Xms256m -Xmx400m"},
+		"ready_cmd":["/opt/kafka/bin/kafka-broker-api-versions.sh","--bootstrap-server","localhost:{self_main_port}"]}},
+		"env":{"KAFKA_BROKERS":"{kafka_addr}"}}`)
+	res := make([]*Result, 2)
+	errs := make([]error, 2)
+	var wg sync.WaitGroup
+	for i := range res {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			res[i], errs[i] = a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: time.Hour, OwnerPID: os.Getpid()})
+		}(i)
+	}
+	wg.Wait()
+	for i, e := range errs {
+		if e != nil {
+			t.Fatalf("lease %d: %v", i, e)
+		}
+	}
+	client := func(r *Result, args ...string) string {
+		t.Helper()
+		out, err := a.D.Run(120*time.Second, append([]string{"run", "--rm", "--pull", "never", "--network", "host", img,
+			"/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", r.Services["kafka"].Addr}, args...)...)
+		if err != nil {
+			t.Fatalf("kafka-topics %v on %s: %v", args, r.Services["kafka"].Addr, err)
+		}
+		return out
+	}
+	for i, r := range res {
+		if r.Env["KAFKA_BROKERS"] != r.Services["kafka"].Addr || !tcpReady(r.Services["kafka"].Addr) {
+			t.Fatalf("env %v services %+v", r.Env, r.Services)
+		}
+		client(r, "--create", "--topic", fmt.Sprintf("topic-%d", i))
+	}
+	for i, r := range res {
+		got := client(r, "--list")
+		if !strings.Contains(got, fmt.Sprintf("topic-%d", i)) || strings.Contains(got, fmt.Sprintf("topic-%d", 1-i)) {
+			t.Fatalf("lease %s lists %q: not isolated", r.ID, got)
+		}
+		st, _ := a.D.Run(30*time.Second, "stats", "--no-stream", "--format", "{{.MemUsage}}", "agentbed-"+r.ID+"-kafka")
+		t.Logf("kafka lease %s on %s, memory %s", r.ID, r.Services["kafka"].Addr, st)
+	}
+}
+
+// Services that need nothing from estol beyond a port and a readiness command: two leases each, isolated.
+func TestDockerOtherServicesAsGeneric(t *testing.T) {
+	cases := []struct {
+		name, image, svc string
+		mark, list       func(i int) []string // run in the container
+		want             func(i int) (has, lacks string)
+	}{
+		{"rabbitmq", "rabbitmq:alpine", `"ports":{"amqp":5672},"memory":"512m","ready_timeout":120`,
+			func(i int) []string { return []string{"rabbitmqctl", "add_vhost", fmt.Sprintf("v%d", i)} },
+			func(int) []string { return []string{"rabbitmqctl", "-q", "list_vhosts"} },
+			func(i int) (string, string) { return fmt.Sprintf("v%d", i), fmt.Sprintf("v%d", 1-i) }},
+		{"mongo", "mongo:7", `"ports":{"mongo":27017},"memory":"1g","ready_timeout":90,"command":["--wiredTigerCacheSizeGB","0.25"]`,
+			func(i int) []string {
+				return []string{"mongosh", "--quiet", "--eval", fmt.Sprintf("db.t.insertOne({n:'doc%d'})", i)}
+			},
+			func(int) []string {
+				return []string{"mongosh", "--quiet", "--eval", "JSON.stringify(db.t.find().toArray().map(x=>x.n))"}
+			},
+			func(i int) (string, string) { return fmt.Sprintf("doc%d", i), fmt.Sprintf("doc%d", 1-i) }},
+		{"elasticsearch", "docker.elastic.co/elasticsearch/elasticsearch:8.17.0",
+			`"ports":{"http":9200},"memory":"1536m","ready_timeout":180,"env":{"discovery.type":"single-node","xpack.security.enabled":"false","ES_JAVA_OPTS":"-Xms256m -Xmx512m"},"ready_cmd":["curl","-sf","localhost:9200/_cluster/health"]`,
+			func(i int) []string { return []string{"curl", "-sf", "-XPUT", fmt.Sprintf("localhost:9200/idx%d", i)} },
+			func(int) []string { return []string{"curl", "-sf", "localhost:9200/_cat/indices"} },
+			func(i int) (string, string) { return fmt.Sprintf("idx%d", i), fmt.Sprintf("idx%d", 1-i) }},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			a := testApp(t, 3)
+			if !a.D.ImageExists(c.image) {
+				t.Skipf("%s is not present: %s", c.image, a.D.PullHint(c.image))
+			}
+			p, repo := repoWith(t, `{"name":"selftest","services":{"svc":{"kind":"generic","image":"`+c.image+`",`+c.svc+`}},"env":{"ADDR":"{svc_addr}"}}`)
+			res := make([]*Result, 2)
+			errs := make([]error, 2)
+			var wg sync.WaitGroup
+			for i := range res {
+				wg.Add(1)
+				go func(i int) {
+					defer wg.Done()
+					res[i], errs[i] = a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: time.Hour, OwnerPID: os.Getpid()})
+				}(i)
+			}
+			wg.Wait()
+			for i, e := range errs {
+				if e != nil {
+					t.Fatalf("lease %d: %v", i, e)
+				}
+			}
+			for i, r := range res {
+				name := "agentbed-" + r.ID + "-svc"
+				if _, err := a.D.Run(60*time.Second, append([]string{"exec", name}, c.mark(i)...)...); err != nil {
+					t.Fatalf("mark: %v", err)
+				}
+				mt, _ := a.D.Run(30*time.Second, "inspect", "--format", `{{range .Mounts}}{{.Type}} {{end}}`, name)
+				if strings.Contains(mt, "volume") || strings.Contains(mt, "bind") {
+					t.Fatalf("lease %s has a volume or bind mount: %q", r.ID, mt)
+				}
+			}
+			for i, r := range res {
+				name := "agentbed-" + r.ID + "-svc"
+				got, err := a.D.Run(60*time.Second, append([]string{"exec", name}, c.list(i)...)...)
+				has, lacks := c.want(i)
+				if err != nil || !strings.Contains(got, has) || strings.Contains(got, lacks) {
+					t.Fatalf("lease %s lists %q (%v): want %s and not %s", r.ID, got, err, has, lacks)
+				}
+				st, _ := a.D.Run(30*time.Second, "stats", "--no-stream", "--format", "{{.MemUsage}}", name)
+				t.Logf("%s lease %s on %s: memory %s, host probe %v", c.name, r.ID, r.Services["svc"].Addr, st, tcpProbe(r.Services["svc"].Addr))
+			}
+		})
+	}
+}

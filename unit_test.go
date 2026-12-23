@@ -1,0 +1,1088 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func write(t *testing.T, dir, name, body string) string {
+	t.Helper()
+	p := filepath.Join(dir, name)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestProfileDefaultsAndValidation(t *testing.T) {
+	d := t.TempDir()
+	os.Mkdir(filepath.Join(d, ".git"), 0o755) // pin the repo root here, whatever checkout the temp dir sits in
+	p := write(t, d, ".estol.json", `{"name":"x","env":{"A":"{pg_dsn}"}}`)
+	got, repo, err := LoadProfile(p, d)
+	if err != nil || len(got.Svcs) != 2 || got.Svcs[0].Name != "pg" || got.Svcs[0].Image != "postgres:16-alpine" || got.Svcs[0].Database != "test-db" ||
+		got.Svcs[1].Name != "redis" || got.Svcs[1].Image != "redis:7-alpine" || repo != d {
+		t.Fatalf("defaults: %+v %q %v", got, repo, err)
+	}
+	other := t.TempDir()
+	os.Mkdir(filepath.Join(other, ".git"), 0o755)
+	if _, repo, _ := LoadProfile(p, other); repo != other {
+		t.Fatalf("an explicit profile file: repo must be the dir argument, got %q", repo)
+	}
+	bad := map[string]string{
+		`{"name":"X"}`:                                                 "profile name",
+		`{"name":"x","env":{"A":"{nope}"}}`:                            "unknown placeholder",
+		`{"name":"x","ports":1,"env":{"A":"{port1}"}}`:                 "ports is 1",
+		`{"name":"x","env":{"A b":"1"}}`:                               "not a valid variable name",
+		`{"name":"x","databases":["a\"; drop"]}`:                       "database name",
+		`{"name":"x","key_paths":["../etc"]}`:                          "inside the repo",
+		`{"name":"x","redis_image":"none","env":{"A":"{redis_addr}"}}`: "unknown placeholder",
+		`{"name":"x","surprise":1}`:                                    "unknown field",
+		`{"name":"x","pg_memory":"lots"}`:                              "memory",
+		`{"name":"x","pg_password":"a b"}`:                             "password",
+		`{"name":"x","pg_password":"p/w#"}`:                            "password",
+		`{"name":"x-"}`:                                                "profile name",
+		`{"name":"x","migrate":[["go","run"]]}`:                        "needs key_paths",
+	}
+	for body, want := range bad {
+		p := write(t, d, "bad.json", body)
+		if _, _, err := LoadProfile(p, "."); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: want error containing %q, got %v", body, want, err)
+		}
+	}
+}
+
+func TestProfileFoundUpwards(t *testing.T) {
+	d := t.TempDir()
+	write(t, d, ".git/HEAD", "ref: refs/heads/main")
+	write(t, d, ".estol.json", `{"name":"up"}`)
+	sub := filepath.Join(d, "a", "b")
+	os.MkdirAll(sub, 0o755)
+	p, repo, err := LoadProfile("", sub)
+	if err != nil || p.Name != "up" || repo != d {
+		t.Fatalf("%v %q %v", p.Name, repo, err)
+	}
+}
+
+func TestProfileSearchStopsAtGitRoot(t *testing.T) {
+	d := t.TempDir()
+	write(t, d, ".estol.json", `{"name":"outer"}`)
+	wt := filepath.Join(d, "worktrees", "feature") // a worktree inside the main checkout: its .git is a file
+	write(t, wt, ".git", "gitdir: /elsewhere")
+	sub := filepath.Join(wt, "pkg")
+	os.MkdirAll(sub, 0o755)
+	if _, _, err := LoadProfile("", sub); err == nil {
+		t.Fatal("a worktree must not pick up the profile of the checkout around it")
+	}
+	write(t, wt, ".estol.json", `{"name":"inner"}`)
+	p, repo, err := LoadProfile("", sub)
+	if err != nil || p.Name != "inner" || repo != wt {
+		t.Fatalf("%v %q %v", p.Name, repo, err)
+	}
+	if _, repo, err := LoadProfile(filepath.Join(d, ".estol.json"), sub); err != nil || repo != wt {
+		t.Fatalf("an explicit profile file: repo is the git root of the current dir, got %q %v", repo, err)
+	}
+}
+
+func TestProfileNotSearchedOutsideGitAndNotWorldWritable(t *testing.T) {
+	d := t.TempDir() // no .git anywhere above: parents must not be searched
+	if gitRoot(d) != "" {
+		t.Skip("the temp dir is inside a git checkout (" + gitRoot(d) + "): set TMPDIR outside it")
+	}
+	write(t, d, ".estol.json", `{"name":"parent"}`)
+	sub := filepath.Join(d, "a")
+	os.MkdirAll(sub, 0o755)
+	if _, _, err := LoadProfile("", sub); err == nil {
+		t.Fatal("outside a git checkout a profile in a parent directory must not be picked up")
+	}
+	p := write(t, d, "w.json", `{"name":"w"}`)
+	os.Chmod(p, 0o666)
+	if _, _, err := LoadProfile(p, d); err == nil || !strings.Contains(err.Error(), "world-writable") {
+		t.Fatalf("a world-writable profile must be refused, got %v", err)
+	}
+}
+
+func TestRunHostKillsTheWholeTreeOnInterrupt(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	stop := make(chan struct{})
+	go func() { time.Sleep(500 * time.Millisecond); close(stop) }()
+	t0 := time.Now()
+	err := runHost([]string{"sh", "-c", "sleep 31.7 & echo $! > " + pidFile + "; wait"}, t.TempDir(), nil, nil, stop)
+	if err != errInterrupted || time.Since(t0) > 7*time.Second {
+		t.Fatalf("runHost must return errInterrupted soon after the stop, got %v after %s", err, time.Since(t0))
+	}
+	b, rerr := os.ReadFile(pidFile)
+	pid, perr := strconv.Atoi(strings.TrimSpace(string(b)))
+	if rerr != nil || perr != nil || pid < 2 {
+		t.Fatalf("the grandchild did not start (pid file %q, %v %v)", b, rerr, perr)
+	}
+	if !processEnded(pid) {
+		syscall.Kill(pid, syscall.SIGKILL)
+		t.Fatalf("the grandchild survived: pid %d", pid)
+	}
+}
+
+// processEnded waits up to 5 s for a process to end: kill(pid, 0) fails, or it is a zombie that init has not reaped yet
+// (a moment under load; for ever in a container without an init process). A process that is really alive after 5 s is not.
+func processEnded(pid int) bool {
+	for i := 0; i < 50; i++ {
+		if syscall.Kill(pid, 0) != nil {
+			return true
+		}
+		if b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat"); err == nil {
+			if j := strings.LastIndex(string(b), ") "); j >= 0 && j+2 < len(b) && b[j+2] == 'Z' {
+				return true
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return false
+}
+
+func TestExpand(t *testing.T) {
+	p := Profile{Env: map[string]string{"A": "x-{pg_port}-{port0}", "B": "{redis_addr}"}}
+	got, err := p.Expand(map[string]string{"pg_port": "1", "port0": "2", "redis_addr": "r"})
+	if err != nil || got["A"] != "x-1-2" || got["B"] != "r" {
+		t.Fatalf("%v %v", got, err)
+	}
+	if _, err := p.Expand(map[string]string{"pg_port": "1"}); err == nil {
+		t.Fatal("a missing value must be an error, not an empty string")
+	}
+}
+
+func TestGoldenKey(t *testing.T) {
+	d := t.TempDir()
+	write(t, d, "migrations/001.sql", "create table a();")
+	p := loadJSON(t, d, `{"name":"k","key_paths":["migrations"]}`)
+	img := map[string]string{"pg": "sha256:img"}
+	k1, err := GoldenKey(p, d, img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if k2, _ := GoldenKey(p, d, img); k2 != k1 {
+		t.Fatal("key must be stable")
+	}
+	write(t, d, "migrations/001.sql", "create table b();")
+	if k3, _ := GoldenKey(p, d, img); k3 == k1 {
+		t.Fatal("changed migration must change the key")
+	}
+	if k4, _ := GoldenKey(p, d, map[string]string{"pg": "sha256:other"}); k4 == k1 {
+		t.Fatal("changed postgres image must change the key")
+	}
+	write(t, d, "migrations/001.sql", "create table a();")
+	other := loadJSON(t, d, `{"name":"k","key_paths":["migrations"],"redis_image":"redis:6-alpine"}`)
+	if k5, _ := GoldenKey(other, d, img); k5 != k1 {
+		t.Fatal("a service without a snapshot is not in the golden image: its image must not change the key")
+	}
+	p.KeyPaths = []string{"missing"}
+	if _, err := GoldenKey(p, d, img); err == nil {
+		t.Fatal("a missing key path must be an error")
+	}
+}
+
+func running(names ...string) map[string]*SvcState {
+	m := map[string]*SvcState{}
+	for _, n := range names {
+		m[n] = &SvcState{State: "running"}
+	}
+	return m
+}
+
+func TestShouldReap(t *testing.T) {
+	now := time.Now()
+	old := now.Add(-time.Hour)
+	alive := func(p int) bool { return p == 100 }
+	mk := func() Lease {
+		return Lease{ID: "a", Want: []string{"pg", "redis"}, Svc: running("pg", "redis"), Created: old, Expires: now.Add(time.Hour)}
+	}
+	cases := []struct {
+		name string
+		mod  func(*Lease)
+		want bool
+	}{
+		{"healthy", func(l *Lease) {}, false},
+		{"expired, no owner (up)", func(l *Lease) { l.Expires = now.Add(-time.Second) }, true},
+		{"expired, owner dead", func(l *Lease) { l.Expires = now.Add(-time.Second); l.OwnerPID = 999 }, true},
+		{"expired, owner alive: a long suite keeps its lease", func(l *Lease) { l.Expires = now.Add(-time.Second); l.OwnerPID = 100 }, false},
+		{"expired a day ago, owner alive (pid reuse)", func(l *Lease) { l.Expires = now.Add(-25 * time.Hour); l.OwnerPID = 100 }, true},
+		{"owner gone", func(l *Lease) { l.OwnerPID = 999 }, true},
+		{"owner alive", func(l *Lease) { l.OwnerPID = 100 }, false},
+		{"owner gone but lease is brand new", func(l *Lease) { l.OwnerPID = 999; l.Created = now }, false},
+		{"no owner (up) is only expired by ttl", func(l *Lease) { l.OwnerPID = 0 }, false},
+		{"redis missing, old", func(l *Lease) { delete(l.Svc, "redis") }, true},
+		{"redis missing, new", func(l *Lease) { delete(l.Svc, "redis"); l.Created = now }, false},
+		{"redis not wanted", func(l *Lease) { delete(l.Svc, "redis"); l.Want = []string{"pg"} }, false},
+		{"pg exited", func(l *Lease) { l.Svc["pg"].State = "exited" }, true},
+		{"only redis left", func(l *Lease) { delete(l.Svc, "pg") }, true},
+		{"a third service is gone", func(l *Lease) { l.Want = []string{"pg", "redis", "mail"} }, true},
+	}
+	for _, c := range cases {
+		l := mk()
+		c.mod(&l)
+		if got, why := shouldReap(l, now, alive); got != c.want {
+			t.Errorf("%s: got %v (%s), want %v", c.name, got, why, c.want)
+		}
+	}
+}
+
+func TestFreePortAvoidsUsed(t *testing.T) {
+	// a range of 10 free ports with 8 marked used: only the 2 left may ever be returned
+	lo := 0
+	for base := 47000; base < 49000 && lo == 0; base += 10 {
+		lo = base
+		for p := base; p < base+10; p++ {
+			if !portFree(p) {
+				lo = 0
+				break
+			}
+		}
+	}
+	if lo == 0 {
+		t.Skip("no 10 consecutive free ports in 47000-48999")
+	}
+	used := map[int]bool{}
+	for p := lo; p < lo+10; p++ {
+		if p != lo+3 && p != lo+7 {
+			used[p] = true
+		}
+	}
+	for i := 0; i < 100; i++ {
+		if p, err := freePortIn(used, lo, 10); err != nil || (p != lo+3 && p != lo+7) {
+			t.Fatalf("got %d %v", p, err)
+		}
+	}
+	for p := lo; p < lo+10; p++ {
+		used[p] = true
+	}
+	if _, err := freePortIn(used, lo, 10); err == nil {
+		t.Fatal("no free port must be an error")
+	}
+}
+
+func TestPortFreeSeesWildcardAndLoopbackListeners(t *testing.T) {
+	for _, addr := range []string{":0", "0.0.0.0:0", "127.0.0.1:0"} {
+		// Another process may take the port between Close and the check (the OS reuses ephemeral ports at once, and
+		// tests of other packages or a second run can be going): try a few ports. A portFree that is wrong fails all.
+		released := false
+		for try := 0; try < 5 && !released; try++ {
+			l, err := net.Listen("tcp", addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			port := l.Addr().(*net.TCPAddr).Port
+			if portFree(port) {
+				t.Errorf("a listener on %s holds port %d but portFree says free", addr, port)
+			}
+			l.Close()
+			released = portFree(port)
+		}
+		if !released {
+			t.Errorf("listeners on %s were released but portFree says taken, five times", addr)
+		}
+	}
+}
+
+func TestTmpfsSizeStaysUnderTheMemoryLimit(t *testing.T) {
+	for mem, want := range map[string]string{"768m": "576m", "1g": "832m", "256m": "128m", "64m": "128m"} {
+		if got := tmpfsSize(mem); got != want {
+			t.Errorf("%s: got %s want %s", mem, got, want)
+		}
+	}
+}
+
+func TestLostReason(t *testing.T) {
+	ok := Lease{Want: []string{"pg", "redis"}, Svc: running("pg", "redis")}
+	if r := lostReason(&ok); r != "" {
+		t.Fatal(r)
+	}
+	exited := Lease{Want: []string{"pg", "mail"}, Svc: running("pg")}
+	exited.Svc["mail"] = &SvcState{State: "exited"}
+	for name, l := range map[string]*Lease{
+		"missing":      nil,
+		"pg exited":    {Want: []string{"pg"}, Svc: map[string]*SvcState{"pg": {State: "exited"}}},
+		"redis exited": {Want: []string{"pg", "redis"}, Svc: map[string]*SvcState{"pg": {State: "running"}, "redis": {State: "exited"}}},
+		"redis gone":   {Want: []string{"pg", "redis"}, Svc: running("pg")},
+		"mail exited":  &exited,
+	} {
+		if lostReason(l) == "" {
+			t.Errorf("%s must be reported as lost", name)
+		}
+	}
+	if r := lostReason(&exited); !strings.Contains(r, "mail is exited") {
+		t.Errorf("the reason must name the service: %q", r)
+	}
+}
+
+func TestShellQuote(t *testing.T) {
+	if got := shq("it's"); got != `'it'\''s'` {
+		t.Fatal(got)
+	}
+}
+
+func TestDefaultMaxFromVMMemory(t *testing.T) {
+	for mib, want := range map[int]int{1959: 3, 2048: 3, 5900: 12 /* 13, capped */, 4096: 8, 700: 1, 100: 1} {
+		if got := defaultMax(mib); got != want {
+			t.Errorf("%d MiB: got %d want %d", mib, got, want)
+		}
+	}
+}
+
+func TestConfigFile(t *testing.T) {
+	d := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("HOME", d) // no default config file there
+	t.Setenv("ESTOL_CONFIG", "")
+	t.Setenv("AGENTBED_CONFIG", "")
+	if c, err := LoadConfig(); err != nil || c.DockerHost != "" {
+		t.Fatalf("a missing default config file is an empty config: %+v %v", c, err)
+	}
+	t.Setenv("ESTOL_CONFIG", filepath.Join(d, "typo.json"))
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("a file named by ESTOL_CONFIG must exist: a typo must not fall back to the everyday docker daemon")
+	}
+	t.Setenv("HOME", "/home/x")
+	t.Setenv("ESTOL_CONFIG", write(t, d, "c.json", `{"docker_host":"unix://${HOME}/.colima/agentbed/docker.sock","start_hint":"start it"}`))
+	c, err := LoadConfig()
+	if err != nil || c.DockerHost != "unix:///home/x/.colima/agentbed/docker.sock" || c.StartHint != "start it" {
+		t.Fatalf("%+v %v", c, err)
+	}
+	for name, body := range map[string]string{
+		"must be unix://":    `{"docker_host":"/var/run/docker.sock"}`,
+		"unknown field":      `{"dockr_host":"x"}`,
+		"on this machine":    `{"docker_host":"tcp://10.0.0.5:2375"}`,
+		"must be unix://2":   `{"docker_host":"ssh://me@box"}`,
+		"expands to nothing": `{"docker_host":"${NOPE_NOT_SET}"}`,
+		"unexpected data":    `{"start_hint":"x"}{"docker_host":"unix:///y.sock"}`,
+	} {
+		t.Setenv("ESTOL_CONFIG", write(t, d, "bad.json", body))
+		if _, err := LoadConfig(); err == nil || !strings.Contains(err.Error(), strings.TrimSuffix(name, "2")) {
+			t.Errorf("%s: %s: got %v", name, body, err)
+		}
+	}
+	for _, body := range []string{``, "  \n", `{}`, `{"docker_host":"tcp://127.0.0.1:2375"}`, `{"docker_host":"tcp://localhost:2375"}`} {
+		t.Setenv("ESTOL_CONFIG", write(t, d, "ok.json", body))
+		if _, err := LoadConfig(); err != nil {
+			t.Errorf("%q should load: %v", body, err)
+		}
+	}
+}
+
+func TestConfigPath(t *testing.T) {
+	d := t.TempDir()
+	home := t.TempDir()
+	t.Setenv("ESTOL_CONFIG", "")
+	t.Setenv("AGENTBED_CONFIG", "")
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", d)
+	if p, ex := ConfigPath(); p != filepath.Join(home, ".config", "estol", "config.json") || ex {
+		t.Fatalf("no file anywhere: the estol path under ~/.config, not explicit: %q %v", p, ex)
+	}
+	write(t, filepath.Join(home, ".config", "agentbed"), "config.json", `{}`)
+	if p, _ := ConfigPath(); p != filepath.Join(home, ".config", "agentbed", "config.json") {
+		t.Fatalf("an existing file under the old name is still found: %q", p)
+	}
+	write(t, filepath.Join(home, ".config", "estol"), "config.json", `{}`)
+	if p, _ := ConfigPath(); p != filepath.Join(home, ".config", "estol", "config.json") {
+		t.Fatalf("the estol file beats the agentbed one: %q", p)
+	}
+	write(t, filepath.Join(d, "agentbed"), "config.json", `{}`)
+	if p, _ := ConfigPath(); p != filepath.Join(d, "agentbed", "config.json") {
+		t.Fatalf("an existing XDG file (old name) beats ~/.config: %q", p)
+	}
+	write(t, filepath.Join(d, "estol"), "config.json", `{}`)
+	if p, _ := ConfigPath(); p != filepath.Join(d, "estol", "config.json") {
+		t.Fatalf("an existing XDG estol file wins: %q", p)
+	}
+	t.Setenv("AGENTBED_CONFIG", "/old/y.json")
+	if p, ex := ConfigPath(); p != "/old/y.json" || !ex {
+		t.Fatalf("AGENTBED_CONFIG still wins and is explicit: %q %v", p, ex)
+	}
+	t.Setenv("ESTOL_CONFIG", "/x/y.json")
+	if p, ex := ConfigPath(); p != "/x/y.json" || !ex {
+		t.Fatalf("ESTOL_CONFIG wins over AGENTBED_CONFIG and is explicit: %q %v", p, ex)
+	}
+}
+
+// The lock directory keeps the first name of the tool on purpose: an older binary and this one must lock the same files.
+func TestStateDirKeepsFirstName(t *testing.T) {
+	home, xdg := t.TempDir(), t.TempDir()
+	t.Setenv("ESTOL_STATE", "")
+	t.Setenv("AGENTBED_STATE", "")
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", xdg)
+	if got, err := StateDir(); err != nil || got != filepath.Join(xdg, "agentbed") {
+		t.Fatalf("with XDG_STATE_HOME: %q, %v", got, err)
+	}
+	t.Setenv("XDG_STATE_HOME", "")
+	if got, err := StateDir(); err != nil || got != filepath.Join(home, ".local", "state", "agentbed") {
+		t.Fatalf("under HOME: %q, %v", got, err)
+	}
+	old, newer := filepath.Join(home, "old"), filepath.Join(home, "new")
+	t.Setenv("AGENTBED_STATE", old)
+	if got, _ := StateDir(); got != old {
+		t.Fatalf("the old variable is read: %q", got)
+	}
+	t.Setenv("ESTOL_STATE", newer)
+	if got, _ := StateDir(); got != newer {
+		t.Fatalf("the new variable wins: %q", got)
+	}
+}
+
+func TestEnvTwoNames(t *testing.T) {
+	t.Setenv("ESTOL_MAX", "")
+	t.Setenv("AGENTBED_MAX", "")
+	if Env("MAX") != "" {
+		t.Fatal("nothing set")
+	}
+	t.Setenv("AGENTBED_MAX", "3")
+	if Env("MAX") != "3" {
+		t.Fatalf("the old name is read when the new one is not set: %q", Env("MAX"))
+	}
+	t.Setenv("ESTOL_MAX", "5")
+	if Env("MAX") != "5" {
+		t.Fatalf("the new name wins: %q", Env("MAX"))
+	}
+	env := map[string]string{"ESTOL_LEASE": "ab12", "ESTOL_PG_PORT": "4100", "OTHER": "x"}
+	withLegacyNames(env)
+	if env["AGENTBED_LEASE"] != "ab12" || env["AGENTBED_PG_PORT"] != "4100" || env["OTHER"] != "x" || len(env) != 5 {
+		t.Fatalf("every ESTOL_ variable gets an AGENTBED_ twin and nothing else changes: %v", env)
+	}
+}
+
+func TestDaemonAndLeaseFromEnvKeepFamiliesApart(t *testing.T) {
+	for _, k := range []string{"ESTOL_CONTEXT", "ESTOL_DOCKER_HOST", "AGENTBED_CONTEXT", "AGENTBED_DOCKER_HOST", "ESTOL_LEASE", "AGENTBED_LEASE"} {
+		t.Setenv(k, "")
+	}
+	t.Setenv("AGENTBED_DOCKER_HOST", "unix:///old.sock")
+	if c, h := daemonFromEnv(); c != "" || h != "unix:///old.sock" {
+		t.Fatalf("an environment with only the old names still selects the daemon: %q %q", c, h)
+	}
+	t.Setenv("ESTOL_CONTEXT", "ctx")
+	if c, h := daemonFromEnv(); c != "ctx" || h != "" {
+		t.Fatalf("the ESTOL_ family wins as a whole, no mixing into a false conflict: %q %q", c, h)
+	}
+	if ids := leaseIDsFromEnv(); len(ids) != 0 {
+		t.Fatalf("no lease named: %v", ids)
+	}
+	t.Setenv("AGENTBED_LEASE", "bbbb")
+	if ids := leaseIDsFromEnv(); len(ids) != 1 || ids[0] != "bbbb" {
+		t.Fatalf("the old name alone is read: %v", ids)
+	}
+	t.Setenv("ESTOL_LEASE", "aaaa")
+	if ids := leaseIDsFromEnv(); len(ids) != 2 || ids[0] != "aaaa" || ids[1] != "bbbb" {
+		t.Fatalf("both names, the new first: %v", ids)
+	}
+	t.Setenv("AGENTBED_LEASE", "aaaa")
+	if ids := leaseIDsFromEnv(); len(ids) != 1 {
+		t.Fatalf("the same lease under both names counts once: %v", ids)
+	}
+	got := withLease([]string{"A=1", "ESTOL_LEASE=x", "AGENTBED_LEASE=y"}, "z")
+	if strings.Join(got, " ") != "A=1 ESTOL_LEASE=z AGENTBED_LEASE=z" {
+		t.Fatalf("both lease variables carry the live lease: %v", got)
+	}
+}
+
+func TestProfileFileNames(t *testing.T) {
+	d := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(d, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, d, ".agentbed.json", `{"name":"legacy"}`)
+	if p, repo, err := LoadProfile("", d); err != nil || p.Name != "legacy" || repo != d {
+		t.Fatalf("a profile under the old file name is still found: %+v %q %v", p, repo, err)
+	}
+	write(t, d, ".estol.json", `{"name":"new"}`)
+	if p, _, err := LoadProfile("", d); err != nil || p.Name != "new" {
+		t.Fatalf(".estol.json beats .agentbed.json in the same directory: %+v %v", p, err)
+	}
+}
+
+func TestResolveDaemon(t *testing.T) {
+	type in struct{ fc, fh, ec, eh, cfg string }
+	for name, c := range map[string]struct {
+		in        in
+		ctx, host string
+		bad       bool
+	}{
+		"nothing":                     {in{}, "", "", false},
+		"config is the default":       {in{cfg: "unix:///c.sock"}, "", "unix:///c.sock", false},
+		"env context beats config":    {in{ec: "c", cfg: "unix:///c.sock"}, "c", "", false},
+		"env host beats config":       {in{eh: "unix:///e.sock", cfg: "unix:///c.sock"}, "", "unix:///e.sock", false},
+		"flag host beats env context": {in{fh: "unix:///f.sock", ec: "c"}, "", "unix:///f.sock", false},
+		"flag context beats env host": {in{fc: "c", eh: "unix:///e.sock"}, "c", "", false},
+		"both flags":                  {in{fc: "c", fh: "unix:///f.sock"}, "", "", true},
+		"both env":                    {in{ec: "c", eh: "unix:///e.sock"}, "", "", true},
+		"bad flag host":               {in{fh: "/var/run/docker.sock"}, "", "", true},
+	} {
+		ctx, host, err := resolveDaemon(c.in.fc, c.in.fh, c.in.ec, c.in.eh, c.in.cfg)
+		if (err != nil) != c.bad || ctx != c.ctx || host != c.host {
+			t.Errorf("%s: got %q %q %v", name, ctx, host, err)
+		}
+	}
+}
+
+func TestWithDaemonForNestedRuns(t *testing.T) {
+	env := []string{"A=1", "AGENTBED_CONTEXT=old", "AGENTBED_DOCKER_HOST=unix:///old.sock", "ESTOL_CONTEXT=older"}
+	if got := withDaemon(env, Docker{Host: "unix:///n.sock"}); strings.Join(got, " ") != "A=1 ESTOL_DOCKER_HOST=unix:///n.sock AGENTBED_DOCKER_HOST=unix:///n.sock" {
+		t.Fatalf("%v", got)
+	}
+	if got := withDaemon(env, Docker{Context: "c"}); strings.Join(got, " ") != "A=1 ESTOL_CONTEXT=c AGENTBED_CONTEXT=c" {
+		t.Fatalf("%v", got)
+	}
+	if got := withDaemon(env, Docker{}); len(got) != 4 {
+		t.Fatalf("with no choice made the environment is left alone: %v", got)
+	}
+}
+
+func TestDockerHostIsSetForTheChildOnly(t *testing.T) {
+	ctx := context.Background()
+	c := Docker{Host: "unix:///x.sock", Context: "ignored"}.command(ctx, []string{"ps"})
+	if strings.Join(c.Args, " ") != "docker ps" {
+		t.Fatalf("with a host, no --context is passed: %v", c.Args)
+	}
+	found := false
+	for _, e := range c.Env {
+		found = found || e == "DOCKER_HOST=unix:///x.sock"
+	}
+	if !found || os.Getenv("DOCKER_HOST") == "unix:///x.sock" {
+		t.Fatal("DOCKER_HOST must be set on the child and not in our own environment")
+	}
+	if c := (Docker{Context: "c"}).command(ctx, []string{"ps"}); strings.Join(c.Args, " ") != "docker --context c ps" || c.Env != nil {
+		t.Fatalf("%v %v", c.Args, c.Env)
+	}
+}
+
+func loadJSON(t *testing.T, dir, body string) Profile {
+	t.Helper()
+	p, _, err := LoadProfile(write(t, dir, ".estol.json", body), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestServicesProfileDefaultsPlaceholdersAndEnv(t *testing.T) {
+	d := t.TempDir()
+	p := loadJSON(t, d, `{"name":"shop","ports":1,"services":{
+		"db":{"kind":"mysql","database":"app","databases":["app_e2e"]},
+		"pg":{"kind":"postgres"},
+		"cache":{"kind":"redis"},
+		"mail":{"kind":"generic","image":"axllent/mailpit:latest","ports":{"smtp":1025,"http":8025},"ready_port":"http"}},
+		"env":{"DB":"{db_dsn}","DBURL":"{db_url}","PG":"{pg_port}","R":"{cache_addr}","SMTP":"{mail_smtp_addr}","HTTP":"{mail_http_port}","FIRST":"{mail_port}","P0":"{port0}"}}`)
+	if got := len(p.Svcs); got != 4 || p.Svcs[0].Name != "cache" || p.Svcs[3].Name != "pg" {
+		t.Fatalf("services must be sorted by name: %+v", p.Svcs)
+	}
+	db := p.Svcs[1]
+	if db.Image != "mysql:8.4" || db.User != "root" || db.Memory != "512m" || len(db.Args) == 0 {
+		t.Fatalf("mysql defaults: %+v", db)
+	}
+	hp := map[string]map[int]int{"db": {3306: 41001}, "pg": {5432: 41002}, "cache": {6379: 41003}, "mail": {1025: 41004, 8025: 41005}}
+	env, err := p.Expand(leaseValues(p, "0123abcd", hp, []int{50000}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"DB": "root:root@tcp(127.0.0.1:41001)/app", "DBURL": "mysql://root:root@127.0.0.1:41001/app", "PG": "41002",
+		"R": "127.0.0.1:41003", "SMTP": "127.0.0.1:41004", "HTTP": "41005", "FIRST": "41004", "P0": "50000"}
+	for k, v := range want {
+		if env[k] != v {
+			t.Errorf("%s: got %q want %q", k, env[k], v)
+		}
+	}
+	// during a golden build only the snapshot services exist: the others, and the ports, are empty but known
+	build := leaseValues(p, "build", map[string]map[int]int{"db": {3306: 1}}, nil)
+	if build["cache_addr"] != "" || build["port0"] != "" || build["db_port"] != "1" {
+		t.Fatalf("build values: %v", build)
+	}
+}
+
+func TestLegacyProfileIsServicesPgAndRedis(t *testing.T) {
+	d := t.TempDir()
+	old := loadJSON(t, d, `{"name":"x","pg_image":"postgres:15-alpine","pg_user":"u","pg_password":"p","pg_database":"d","databases":["e"],"pg_memory":"1g","redis_memory":"64m",
+		"env":{"A":"{pg_dsn}","B":"{redis_addr}"}}`)
+	neu := loadJSON(t, d, `{"name":"x","services":{"pg":{"kind":"postgres","image":"postgres:15-alpine","user":"u","password":"p","database":"d","databases":["e"],"memory":"1g"},
+		"redis":{"kind":"redis","memory":"64m"}},"env":{"A":"{pg_dsn}","B":"{redis_addr}"}}`)
+	if a, b := fmt.Sprint(old.Svcs), fmt.Sprint(neu.Svcs); a != b {
+		t.Fatalf("the two spellings must give the same services:\n%s\n%s", a, b)
+	}
+	k1, _ := GoldenKey(old, d, map[string]string{"pg": "i"})
+	k2, _ := GoldenKey(neu, d, map[string]string{"pg": "i"})
+	if k1 != k2 {
+		t.Fatal("the two spellings must share golden images")
+	}
+	none := loadJSON(t, d, `{"name":"x","redis_image":"none"}`)
+	if len(none.Svcs) != 1 || none.Svcs[0].Name != "pg" {
+		t.Fatalf("redis_image none: %+v", none.Svcs)
+	}
+	// the variables older profiles and agents know
+	hp := map[string]map[int]int{"pg": {5432: 41002}, "redis": {6379: 41003}}
+	env := map[string]string{}
+	for _, s := range old.Svcs {
+		for k, v := range s.agentEnv(hp[s.Name]) {
+			env[k] = v
+		}
+	}
+	for k, v := range map[string]string{"ESTOL_PG_PORT": "41002", "ESTOL_PG_DSN": "postgres://u:p@127.0.0.1:41002/d?sslmode=disable", "ESTOL_REDIS_ADDR": "127.0.0.1:41003"} {
+		if env[k] != v {
+			t.Errorf("%s: got %q want %q", k, env[k], v)
+		}
+	}
+}
+
+func TestServiceProfileErrors(t *testing.T) {
+	d := t.TempDir()
+	bad := map[string]string{
+		`{"name":"x","services":{}}`:                                                                 "services is empty",
+		`{"name":"x","services":{"db":{"kind":"oracle"}}}`:                                           "not one of",
+		`{"name":"x","services":{"db":{}}}`:                                                          "kind is required",
+		`{"name":"x","services":{"Db":{"kind":"redis"}}}`:                                            "service name",
+		`{"name":"x","services":{"a_b":{"kind":"redis"}}}`:                                           "service name",
+		`{"name":"x","services":{"c":{"kind":"redis","user":"u"}}}`:                                  "user does not apply to kind redis",
+		`{"name":"x","services":{"g":{"kind":"generic"}}}`:                                           "needs an image",
+		`{"name":"x","services":{"g":{"kind":"generic","image":"a"}}}`:                               "ports must name",
+		`{"name":"x","services":{"g":{"kind":"generic","image":"a","ports":{"a":1,"b":2}}}}`:         "ready_port",
+		`{"name":"x","services":{"g":{"kind":"generic","image":"-v x","ports":{"a":1}}}}`:            "docker image reference",
+		`{"name":"x","services":{"g":{"kind":"generic","image":"a","ports":{"a":1},"tmpfs":["r"]}}}`: "tmpfs path",
+		`{"name":"x","services":{"pg":{"kind":"postgres"}},"pg_image":"postgres:15"}`:                "services together with pg_image",
+		`{"name":"x","services":{"pg":{"kind":"postgres"}},"env":{"A":"{db_port}"}}`:                 "unknown placeholder",
+		`{"name":"x","services":{"c":{"kind":"redis"}},"migrate":[["x"]],"key_paths":["a"]}`:         "needs a postgres or mysql",
+		`{"name":"x","services":{"m":{"kind":"mysql","user":"a b"}}}`:                                "user must match",
+	}
+	for body, want := range bad {
+		p := write(t, d, "bad.json", body)
+		if _, _, err := LoadProfile(p, "."); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: want error containing %q, got %v", body, want, err)
+		}
+	}
+}
+
+func TestParsePSNewAndOlderLeases(t *testing.T) {
+	line := func(f ...string) string { return strings.Join(f, "|") }
+	v2 := func(name, state, ports, lease, svc string) string {
+		return line(name, "", "", "", "", "", "", "", "", state, ports, lease, svc, "db,mail", "1900000000", "77", "41010,41011", "shop", "1800000000")
+	}
+	out := strings.Join([]string{
+		strings.Replace(v2("agentbed-aaaa1111-db", "running", "127.0.0.1:41001->3306/tcp", "aaaa1111", "db"), "agentbed-aaaa1111-db||", "agentbed-aaaa1111-db|build|", 1), // inherited role=build
+		v2("agentbed-aaaa1111-mail", "running", "127.0.0.1:41002->1025/tcp, 127.0.0.1:41003->8025/tcp", "aaaa1111", "mail"),
+		// a lease of the version before services: containers pg and redis, the flag only on pg
+		line("agentbed-bbbb2222-pg", "pg", "bbbb2222", "1900000000", "55", "41020", "old", "1800000000", "1", "running", "127.0.0.1:41021->5432/tcp", "", "", "", "", "", "", "", ""),
+		line("agentbed-bbbb2222-redis", "redis", "bbbb2222", "1900000000", "", "", "old", "1800000000", "", "exited", "", "", "", "", "", "", "", "", ""),
+		line("agentbed-build-0123456789ab-pg", "build", "", "1900000000", "", "", "", "", "", "running", "", "", "", "", "", "", "", "", ""),
+		line("agentbed-cccc3333-redis", "redis", "cccc3333", "1900000000", "", "", "old", "1800000000", "", "running", "", "", "", "", "", "", "", "", ""), // only redis left
+		line("agentbed-notours", "", "", "", "", "", "", "", "", "running", "", "", "", "", "", "", "", "", ""),
+	}, "\n")
+	leases, builds := parsePS(out)
+	if len(leases) != 3 || len(builds) != 1 {
+		t.Fatalf("got %d leases %d builds: %+v", len(leases), len(builds), leases)
+	}
+	a := leases[0]
+	if a.ID != "aaaa1111" || a.Profile != "shop" || a.OwnerPID != 77 || len(a.Ports) != 2 || len(a.Want) != 2 || a.Legacy {
+		t.Fatalf("v2 lease: %+v", a)
+	}
+	if a.Svc["mail"].Ports[1025] != 41002 || a.Svc["mail"].Ports[8025] != 41003 || a.Svc["db"].Ports[3306] != 41001 {
+		t.Fatalf("ports: %+v %+v", a.Svc["mail"], a.Svc["db"])
+	}
+	if got := a.servicePorts(); got != "db:41001 mail:41002/41003" {
+		t.Fatalf("servicePorts: %q", got)
+	}
+	if got := a.hostPorts(); len(got) != 3 {
+		t.Fatalf("hostPorts: %v", got)
+	}
+	b := leases[1]
+	if !b.Legacy || b.ID != "bbbb2222" || len(b.Want) != 2 || b.OwnerPID != 55 || b.Svc["pg"].Ports[5432] != 41021 || b.state() != "redis is exited" {
+		t.Fatalf("older lease: %+v state %s", b, b.state())
+	}
+	if c := leases[2]; !c.Legacy || c.problem() == "" {
+		t.Fatalf("a lease with only redis left must be broken: %+v", c)
+	}
+}
+
+func TestRunArgs(t *testing.T) {
+	d := t.TempDir()
+	p := loadJSON(t, d, `{"name":"x","services":{"db":{"kind":"mysql"},"pg":{"kind":"postgres"},"cache":{"kind":"redis"},
+		"mail":{"kind":"generic","image":"m:1","ports":{"smtp":1025},"env":{"B":"2","A":"1"},"command":["serve","--x"],"tmpfs":["/data"]}}}`)
+	by := map[string]Svc{}
+	for _, s := range p.Svcs {
+		by[s.Name] = s
+	}
+	join := func(a []string) string { return strings.Join(a, " ") }
+	my := join(runArgs(by["db"], "agentbed-i-db", "gold-db", "999:998", []string{"l=1"}, nil))
+	for _, want := range []string{"--user mysql", "--memory 512m", "--tmpfs /var/lib/mysql:rw,uid=999,gid=998,mode=700,size=320m", "-p 127.0.0.1::3306", "--entrypoint sh",
+		"--label l=1", "--pull never", "gold-db -c cp -a /golden/. /var/lib/mysql/ && exec mysqld --datadir=/var/lib/mysql '--skip-log-bin'"} {
+		if !strings.Contains(my, want) {
+			t.Errorf("mysql: %q missing from %s", want, my)
+		}
+	}
+	pg := join(runArgs(by["pg"], "n", "gold-pg", "70:70", nil, nil))
+	if !strings.Contains(pg, "exec postgres -D /var/lib/postgresql/data '-c' 'fsync=off'") || !strings.Contains(pg, "--user postgres") || !strings.Contains(pg, "size=576m") {
+		t.Errorf("postgres: %s", pg)
+	}
+	rd := join(runArgs(by["cache"], "n", "", "", nil, nil))
+	if !strings.HasSuffix(rd, "redis:7-alpine redis-server --save  --appendonly no") || !strings.Contains(rd, "--tmpfs /data") || !strings.Contains(rd, "--pids-limit 128") {
+		t.Errorf("redis: %s", rd)
+	}
+	g := join(runArgs(by["mail"], "n", "", "", nil, []string{"/var/lib/x"}))
+	if !strings.HasSuffix(g, "-e A=1 -e B=2 m:1 serve --x") || !strings.Contains(g, "--tmpfs /data") || !strings.Contains(g, "--tmpfs /var/lib/x:rw,size=128m") || !strings.Contains(g, "-p 127.0.0.1::1025") {
+		t.Errorf("generic: %s", g)
+	}
+}
+
+func TestLeaseWeightScalesWithServiceMemory(t *testing.T) {
+	d := t.TempDir()
+	for body, want := range map[string]int{
+		`{"name":"x"}`: 400, // the measured shape: postgres 768m + redis 128m
+		`{"name":"x","services":{"db":{"kind":"mysql"}}}`:                                      400,  // never below the measured budget
+		`{"name":"x","services":{"a":{"kind":"postgres","memory":"2g"},"b":{"kind":"mysql"}}}`: 1142, // (2048+512)*400/896
+	} {
+		if got := leaseWeightMiB(loadJSON(t, d, body)); got != want {
+			t.Errorf("%s: got %d want %d", body, got, want)
+		}
+	}
+	if defaultMaxFor(5900, 1142) != 4 || defaultMaxFor(5900, 400) != 12 {
+		t.Error("the limit must follow the weight")
+	}
+}
+
+// Every profile shipped under examples/ must keep loading, and postgres-redis.json (the older pg_* spelling) must keep
+// becoming the two services pg and redis.
+func TestExampleProfilesLoad(t *testing.T) {
+	files, _ := filepath.Glob("examples/*.json")
+	if len(files) < 3 {
+		t.Fatalf("examples: %v", files)
+	}
+	files = append(files, filepath.Join("examples", "quickstart", ".estol.json"))
+	for _, f := range files {
+		p, _, err := LoadProfile(f, ".")
+		if err != nil {
+			t.Errorf("%s: %v", f, err)
+			continue
+		}
+		if len(p.Svcs) == 0 {
+			t.Errorf("%s: no services", f)
+		}
+		if filepath.Base(f) == "postgres-redis.json" {
+			if len(p.Svcs) != 2 || p.Svcs[0].Name != "pg" || p.Svcs[1].Name != "redis" {
+				t.Errorf("%s: want services pg and redis, got %+v", f, p.Svcs)
+			}
+		}
+	}
+}
+
+func TestPruneRefs(t *testing.T) {
+	now := time.Now()
+	set := func(ageH int, old bool, refs ...string) *goldenSet {
+		return &goldenSet{newest: now.Add(-time.Duration(ageH) * time.Hour), refs: refs, old: old}
+	}
+	sets := []*goldenSet{
+		set(1, false, "p/pg:a", "p/db:a"),  // new
+		set(30, false, "p/pg:b", "p/db:b"), // second newest
+		set(50, false, "p/pg:c", "p/db:c"), // third: beyond keep=2
+		set(2, false, "p/pg:d"),            // beyond keep only if older ones came first: it is the second newest
+		set(40, true, "p:old1"),            // old scheme: always goes, once a day old
+		set(5, true, "p:old2"),             // old scheme but young: stays
+	}
+	got := pruneRefs(sets, 2, now)
+	want := map[string]bool{"p/pg:c": true, "p/db:c": true, "p:old1": true, "p/pg:b": true, "p/db:b": true}
+	// keep=2 keeps "a" (1h) and "d" (2h); "b" (30h) and "c" (50h) go, and so does old1
+	if len(got) != len(want) {
+		t.Fatalf("got %v", got)
+	}
+	for _, r := range got {
+		if !want[r] {
+			t.Errorf("must not remove %s", r)
+		}
+	}
+	if got := pruneRefs([]*goldenSet{set(1, false, "x"), set(2, false, "y")}, 1, now); len(got) != 0 {
+		t.Errorf("a set younger than a day is never removed: %v", got)
+	}
+}
+
+func TestReviewFixes(t *testing.T) {
+	d := t.TempDir()
+	// a repository component docker accepts: no two separators in a row
+	for name, ok := range map[string]bool{"shop-api": true, "a_b-c": true, "selftest": true, "a_-b": false, "a--b": false, "-a": false, "a_": false, strings.Repeat("a", 41): false} {
+		_, _, err := LoadProfile(write(t, d, "n.json", `{"name":"`+name+`"}`), d)
+		if (err == nil) != ok {
+			t.Errorf("name %q: ok=%v err=%v", name, ok, err)
+		}
+	}
+	// a MySQL user name has at most 32 characters
+	long := strings.Repeat("u", 33)
+	if _, _, err := LoadProfile(write(t, d, "m.json", `{"name":"x","services":{"db":{"kind":"mysql","user":"`+long+`"}}}`), d); err == nil || !strings.Contains(err.Error(), "32 characters") {
+		t.Errorf("long mysql user: %v", err)
+	}
+	// redis_memory beside redis_image none loaded before services existed: it still does
+	if p := loadJSON(t, d, `{"name":"x","redis_image":"none","redis_memory":"64m"}`); len(p.Svcs) != 1 {
+		t.Errorf("%+v", p.Svcs)
+	}
+	// an interrupt is passed through unwrapped, so the exit code stays 128 + signal
+	if wrapErr(errInterrupted, "service %s", "pg") != errInterrupted {
+		t.Error("wrapErr must not wrap an interrupt")
+	}
+	if e := wrapErr(fmt.Errorf("boom"), "service %s", "pg"); e == nil || e.Error() != "service pg: boom" {
+		t.Errorf("wrapErr: %v", e)
+	}
+	// a probe that fails says why
+	l, _ := net.Listen("tcp", "127.0.0.1:0")
+	addr := l.Addr().String()
+	go func() { c, _ := l.Accept(); c.Close() }() // accepts and drops at once: not ready
+	time.Sleep(50 * time.Millisecond)
+	if err := tcpProbe(addr); err == nil || !strings.Contains(err.Error(), "closed it") {
+		t.Errorf("a port that accepts and closes is not ready: %v", err)
+	}
+	l.Close()
+	if err := tcpProbe(addr); err == nil {
+		t.Error("a closed port is not ready")
+	}
+}
+
+func TestSelfPickedPortsForServicesThatAdvertiseTheirOwnAddress(t *testing.T) {
+	d := t.TempDir()
+	p := loadJSON(t, d, `{"name":"x","services":{"kafka":{"kind":"generic","image":"k:1","memory":"1g","ports":{"main":0,"ctl":9093},"ready_port":"main",
+		"env":{"ADV":"PLAINTEXT://{self_host}:{self_main_port}","LISTEN":"PLAINTEXT://:{self_main_port},CTL://:{self_ctl_port}","JSON":"{\"a\":1}"},
+		"command":["--port={self_main_port}"],"ready_cmd":["check","localhost:{self_main_port}"]}},
+		"env":{"K":"{kafka_addr}","C":"{kafka_ctl_port}"}}`)
+	k := p.Svcs[0]
+	if got := k.cports(); got[0].Name != "main" || got[1].Name != "ctl" {
+		t.Fatalf("a port the profile leaves to estol comes first and stays first: %+v", got)
+	}
+	n := 44000
+	r, err := k.resolve(func() (int, error) { n++; return n, nil })
+	if err != nil || r.Ports["main"] != 44001 || r.Ports["ctl"] != 9093 || !r.picked["main"] || r.picked["ctl"] || k.Ports["main"] != 0 {
+		t.Fatalf("resolve must pick only the 0 ports and leave the original alone: %+v %v / %+v", r.Ports, err, k.Ports)
+	}
+	args := strings.Join(runArgs(r, "n", "", "", nil, nil), " ")
+	for _, want := range []string{"-p 127.0.0.1:44001:44001", "-p 127.0.0.1::9093", "-e ADV=PLAINTEXT://127.0.0.1:44001", "-e LISTEN=PLAINTEXT://:44001,CTL://:9093",
+		`-e JSON={"a":1}`, "k:1 --port=44001"} {
+		if !strings.Contains(args, want) {
+			t.Errorf("%q missing from %s", want, args)
+		}
+	}
+	if got := strings.Join(r.selfArgs(r.ReadyCmd), " "); got != "check localhost:44001" {
+		t.Errorf("ready_cmd: %s", got)
+	}
+	hp := map[string]map[int]int{"kafka": {44001: 44001, 9093: 40007}}
+	rp := p
+	rp.Svcs = []Svc{r}
+	env, err := rp.Expand(leaseValues(rp, "id", hp, nil))
+	if err != nil || env["K"] != "127.0.0.1:44001" || env["C"] != "40007" {
+		t.Fatalf("%v %v", env, err)
+	}
+	for body, want := range map[string]string{
+		`{"name":"x","services":{"g":{"kind":"generic","image":"a","ports":{"a":1},"env":{"X":"{self_nope_port}"}}}}`: "unknown placeholder {self_nope_port}",
+		`{"name":"x","services":{"g":{"kind":"generic","image":"a","ports":{"a":1},"command":["{self_b_port}"]}}}`:    "unknown placeholder {self_b_port}",
+		`{"name":"x","services":{"g":{"kind":"generic","image":"a","ports":{"a":-1}}}}`:                               "1 to 65535",
+	} {
+		if _, _, err := LoadProfile(write(t, d, "bad.json", body), d); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: want %q, got %v", body, want, err)
+		}
+	}
+}
+
+func TestVersionString(t *testing.T) {
+	old := version
+	defer func() { version = old }()
+	version = "v1.2.3"
+	if got := versionString(); got != "v1.2.3" {
+		t.Fatalf("the ldflags version wins: %q", got)
+	}
+	version = ""
+	if got := versionString(); got == "" {
+		t.Fatal("never empty")
+	}
+}
+
+func TestInheritedHost(t *testing.T) {
+	cases := []struct {
+		name, env, ctx, host, want string
+		wantErr                    bool
+	}{
+		{"unset", "", "", "", "", false},
+		{"local socket", "unix:///var/run/docker.sock", "", "", "unix:///var/run/docker.sock", false},
+		{"loopback tcp", "tcp://127.0.0.1:2375", "", "", "tcp://127.0.0.1:2375", false},
+		{"remote tcp refused", "tcp://10.0.0.5:2375", "", "", "", true},
+		{"ssh refused", "ssh://user@host", "", "", "", true},
+		{"a flag selected the host: not our business", "tcp://10.0.0.5:2375", "", "unix:///x.sock", "", false},
+		{"a context was selected", "tcp://10.0.0.5:2375", "c", "", "", false},
+	}
+	for _, c := range cases {
+		t.Setenv("DOCKER_HOST", c.env)
+		got, err := inheritedHost(c.ctx, c.host)
+		if (err != nil) != c.wantErr || got != c.want || (err != nil && !strings.Contains(err.Error(), "DOCKER_HOST")) {
+			t.Errorf("%s: got %q %v", c.name, got, err)
+		}
+	}
+	if w := (Docker{Inherited: "unix:///a.sock"}).Where(); !strings.Contains(w, "unix:///a.sock") || !strings.Contains(w, "DOCKER_HOST") {
+		t.Errorf("Where must name the inherited endpoint: %q", w)
+	}
+}
+
+func TestShouldForward(t *testing.T) {
+	cases := []struct {
+		sig     os.Signal
+		grouped bool
+		want    bool
+	}{
+		{syscall.SIGINT, false, false}, // terminal: the tty already sent it to the command
+		{syscall.SIGINT, true, true},
+		{syscall.SIGTERM, false, true},
+		{syscall.SIGTERM, true, true},
+		{syscall.SIGHUP, false, true},
+		{syscall.SIGHUP, true, true},
+	}
+	for _, c := range cases {
+		if got := shouldForward(c.sig, c.grouped); got != c.want {
+			t.Errorf("%v grouped=%v: got %v", c.sig, c.grouped, got)
+		}
+	}
+}
+
+func TestFreshIDAvoidsLiveLeases(t *testing.T) {
+	leases := []Lease{{ID: "aaaaaaaa"}, {ID: "bbbbbbbb"}}
+	seq := []string{"aaaaaaaa", "bbbbbbbb", "cccccccc"}
+	i := 0
+	gen := func() string { i++; return seq[i-1] }
+	if id, err := freshID(leases, gen); err != nil || id != "cccccccc" || i != 3 {
+		t.Fatalf("got %q %v after %d draws", id, err, i)
+	}
+	if _, err := freshID(leases, func() string { return "aaaaaaaa" }); err == nil {
+		t.Fatal("a generator that only collides must end in an error, not loop forever")
+	}
+}
+
+func TestCheckTTL(t *testing.T) {
+	cases := []struct {
+		d  time.Duration
+		ok bool
+	}{
+		{-time.Hour, false}, {0, false}, {time.Second, true}, {2 * time.Hour, true},
+		{30 * 24 * time.Hour, true}, {30*24*time.Hour + time.Second, false},
+	}
+	for _, c := range cases {
+		if err := checkTTL(c.d); (err == nil) != c.ok {
+			t.Errorf("%s: got %v", c.d, err)
+		}
+	}
+}
+
+func TestRelPath(t *testing.T) {
+	cases := []struct {
+		f  string
+		ok bool
+	}{
+		{"a.sql", true}, {"db/a.sql", true}, {"..foo.sql", true}, {"db/../a.sql", true}, {"./a", true}, {"...", true},
+		{"", false}, {"..", false}, {"../a", false}, {"a/../../b", false}, {"/etc/passwd", false},
+	}
+	for _, c := range cases {
+		if err := relPath(c.f); (err == nil) != c.ok {
+			t.Errorf("%q: got %v", c.f, err)
+		}
+	}
+}
+
+func TestFailureTextHasNoDanglingColon(t *testing.T) {
+	err := fmt.Errorf("exit status 1")
+	if got := failureText("ps", err, ""); got != "docker ps: exit status 1" {
+		t.Errorf("empty stderr: %q", got)
+	}
+	if got := failureText("ps", err, "no daemon"); got != "docker ps: exit status 1: no daemon" {
+		t.Errorf("with stderr: %q", got)
+	}
+}
+
+// fakeOwner is a FileInfo whose owner we choose: a test cannot create a file owned by another user.
+type fakeOwner struct {
+	os.FileInfo
+	uid  uint32
+	perm os.FileMode // when not zero, the permission bits it reports
+}
+
+func (f fakeOwner) Sys() any { return &syscall.Stat_t{Uid: f.uid} }
+
+func (f fakeOwner) Mode() os.FileMode {
+	if f.perm != 0 {
+		return f.FileInfo.Mode()&^os.ModePerm | f.perm
+	}
+	return f.FileInfo.Mode()
+}
+
+func TestOwnedByUserOrRoot(t *testing.T) {
+	fi, err := os.Stat(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	me := uint32(os.Geteuid())
+	for _, c := range []struct {
+		uid  uint32
+		want bool
+	}{{me, true}, {0, true}, {me + 12345, false}} {
+		if got := ownedByUserOrRoot(fakeOwner{FileInfo: fi, uid: c.uid}); got != c.want {
+			t.Errorf("uid %d (euid %d): got %v, want %v", c.uid, me, got, c.want)
+		}
+	}
+	// a real file made by this process is ours, so a normal search still finds it
+	d := t.TempDir()
+	if err := os.Mkdir(filepath.Join(d, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(d, ".estol.json"), []byte(`{"name":"mine"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if p, _, err := LoadProfile("", d); err != nil || p.Name != "mine" {
+		t.Fatalf("own profile must load: %+v %v", p, err)
+	}
+}
+
+func TestUntrustedProfile(t *testing.T) {
+	fi, err := os.Stat(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	me, other := uint32(os.Geteuid()), uint32(os.Geteuid())+12345
+	ok := func(uid uint32) os.FileInfo { return fakeOwner{FileInfo: fi, uid: uid} }
+	if r := untrustedProfile(ok(me), ok(me), ok(me)); r != "" {
+		t.Errorf("all ours: %q", r)
+	}
+	if r := untrustedProfile(ok(0), ok(me), ok(0)); r != "" {
+		t.Errorf("root-owned file and directory are fine: %q", r)
+	}
+	for name, c := range map[string][3]os.FileInfo{
+		"file":      {ok(other), ok(me), ok(me)},
+		"symlink":   {ok(me), ok(other), ok(me)},
+		"directory": {ok(me), ok(me), ok(other)},
+	} {
+		if r := untrustedProfile(c[0], c[1], c[2]); r == "" {
+			t.Errorf("%s of another user must be refused", name)
+		}
+	}
+	if r := untrustedProfile(ok(me), ok(me), fakeOwner{FileInfo: fi, uid: me, perm: fi.Mode().Perm() | 0o002}); !strings.Contains(r, "world-writable") {
+		t.Errorf("world-writable directory: %q", r)
+	}
+	if r := untrustedProfile(ok(me), ok(me), fakeOwner{FileInfo: fi, uid: me, perm: 0o775}); r != "" {
+		t.Errorf("group-writable directory is allowed: %q", r)
+	}
+	// the whole path: a profile in a world-writable directory is refused when found by searching, and loads when named
+	d := t.TempDir()
+	if err := os.Mkdir(filepath.Join(d, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := write(t, d, ".estol.json", `{"name":"shared"}`)
+	if err := os.Chmod(d, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := LoadProfile("", d); err == nil || !strings.Contains(err.Error(), "world-writable") {
+		t.Fatalf("a profile found in a world-writable directory must be refused, got %v", err)
+	}
+	if pr, _, err := LoadProfile(p, d); err != nil || pr.Name != "shared" {
+		t.Fatalf("the same file named with --profile loads: %+v %v", pr, err)
+	}
+}

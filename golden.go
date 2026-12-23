@@ -1,0 +1,328 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"sort"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+// EnsureGolden returns the golden image tag of each snapshot service (name to tag) for this profile and repo state,
+// building them when missing. One build per key at a time: other callers wait, then find the images. A profile
+// without a postgres or mysql service has none.
+func (a *App) EnsureGolden(p Profile, repo string) (map[string]string, error) {
+	snap := p.snapshotSvcs()
+	tags := map[string]string{}
+	if len(snap) == 0 {
+		return tags, nil
+	}
+	ids := map[string]string{}
+	for _, s := range snap {
+		id, err := a.D.ImageID(s.Image)
+		if err != nil {
+			return nil, err
+		}
+		ids[s.Name] = id
+	}
+	key, err := GoldenKey(p, repo, ids)
+	if err != nil {
+		return nil, err
+	}
+	for _, s := range snap {
+		tags[s.Name] = "agentbed-golden/" + p.Name + "/" + s.Name + ":" + key[:12]
+	}
+	all := func() bool { // a set is one unit: a missing member (pruned, half built) means build again
+		for _, t := range tags {
+			if !a.D.ImageExists(t) {
+				return false
+			}
+		}
+		return true
+	}
+	if all() {
+		return tags, nil
+	}
+	lk, err := LockFile(a.State+"/golden-"+key[:12]+".lock", 20*time.Minute, a.Stop)
+	if err != nil {
+		return nil, err
+	}
+	defer lk.Unlock()
+	if all() {
+		return tags, nil
+	}
+	a.logf("building golden image(s) %s (first use of this migration set)", key[:12])
+	t0 := time.Now()
+	if err := a.buildGolden(p, repo, key, tags); err != nil {
+		return nil, wrapErr(err, "golden image build failed")
+	}
+	a.logf("golden image(s) built in %.1fs", time.Since(t0).Seconds())
+	return tags, nil
+}
+
+// buildArgs is the docker run command of a build container: the engine's own entrypoint, its data directory moved to
+// /golden (a path the base image does not declare a VOLUME, so `docker commit` keeps it).
+func buildArgs(s Svc, name, expires string, volumes []string) []string {
+	run := []string{"run", "-d", "--pull", "never", "--name", name, "--memory", "1g", "--label", lRole + "=build", "--label", lExpires + "=" + expires}
+	for _, v := range append([]string{s.dataDir()}, volumes...) { // a mount stops docker making an anonymous disk volume
+		run = append(run, "--tmpfs", v)
+	}
+	if s.Kind == "mysql" {
+		run = append(run, "-e", "MYSQL_ROOT_PASSWORD="+s.Password, "-p", "127.0.0.1::3306", s.Image, "--datadir=/golden")
+		return append(run, s.Args...)
+	}
+	return append(run, "-e", "POSTGRES_USER="+s.User, "-e", "POSTGRES_PASSWORD="+s.Password, "-e", "POSTGRES_DB="+s.Database,
+		"-e", "PGDATA=/golden", "-p", "127.0.0.1::5432", s.Image)
+}
+
+// sql runs SQL in the build container: stdin is the script, db the database it runs in.
+func (a *App) sql(s Svc, name, db, stdin string, extra ...string) error {
+	var args []string
+	if s.Kind == "mysql" {
+		args = []string{"exec", "-i", "-e", "MYSQL_PWD=" + s.Password, name, "mysql", "--protocol=tcp", "-h127.0.0.1", "-uroot",
+			"--default-character-set=utf8mb4", "--comments", "--database=" + db}
+	} else {
+		args = []string{"exec", "-i", "-e", "PGPASSWORD=" + s.Password, name, "psql", "-h", "127.0.0.1", "-U", s.User, "-d", db, "-v", "ON_ERROR_STOP=1", "-q"}
+	}
+	_, err := a.D.RunIn(10*time.Minute, stdin, append(args, extra...)...)
+	return err
+}
+
+// setupSQL creates the extra databases (and for mysql the non-root user), then runs the init files.
+func (a *App) setupSQL(s Svc, name, repo string) error {
+	if s.Kind == "mysql" {
+		var b strings.Builder
+		for _, db := range append([]string{s.Database}, s.Databases...) {
+			fmt.Fprintf(&b, "CREATE DATABASE IF NOT EXISTS `%s`;\n", db)
+		}
+		if s.User != "root" {
+			fmt.Fprintf(&b, "CREATE USER IF NOT EXISTS '%s'@'%%' IDENTIFIED BY '%s';\n", s.User, s.Password)
+			for _, db := range append([]string{s.Database}, s.Databases...) {
+				fmt.Fprintf(&b, "GRANT ALL PRIVILEGES ON `%s`.* TO '%s'@'%%';\n", db, s.User)
+			}
+		}
+		if err := a.sql(s, name, "mysql", b.String()); err != nil {
+			return fmt.Errorf("service %s: creating databases: %v", s.Name, err)
+		}
+	} else {
+		for _, db := range s.Databases {
+			if db == s.Database {
+				continue
+			}
+			if err := a.sql(s, name, "postgres", "", "-c", `CREATE DATABASE "`+db+`"`); err != nil {
+				return fmt.Errorf("service %s: creating database %s: %v", s.Name, db, err)
+			}
+		}
+	}
+	for _, f := range s.InitSQL {
+		b, err := os.ReadFile(repo + "/" + f)
+		if err != nil {
+			return err
+		}
+		var extra []string
+		if s.Kind == "postgres" {
+			extra = []string{"-f", "-"}
+		}
+		if err := a.sql(s, name, s.Database, string(b), extra...); err != nil {
+			return fmt.Errorf("service %s: init sql %s: %v", s.Name, f, err)
+		}
+	}
+	return nil
+}
+
+func (a *App) buildGolden(p Profile, repo, key string, tags map[string]string) error {
+	snap := p.snapshotSvcs()
+	bname := func(s Svc) string { return "agentbed-build-" + key[:12] + "-" + s.Name }
+	removeAll := func() {
+		for _, s := range snap {
+			a.cleanup().Run(120*time.Second, "rm", "-f", "-v", bname(s)) // a stale one is from a crashed build (we hold the key lock)
+		}
+	}
+	removeAll()
+	defer removeAll()
+	expires := strconv.FormatInt(time.Now().Add(45*time.Minute).Unix(), 10) // longer than the steps below add up to
+	for _, s := range snap {
+		if _, err := a.D.Run(120*time.Second, buildArgs(s, bname(s), expires, a.volumeTmpfs(s.Image, []string{s.dataDir()}))...); err != nil {
+			return wrapErr(err, "service %s", s.Name)
+		}
+	}
+	hp := map[string]map[int]int{}
+	for _, s := range snap {
+		m, err := a.servicePorts(s, bname(s))
+		if err != nil {
+			return err
+		}
+		hp[s.Name] = m
+	}
+	if err := a.waitAll(snap, bname, hp, func(Svc) time.Duration { return 90 * time.Second }); err != nil {
+		return err
+	}
+	owners := map[string]string{}
+	for _, s := range snap {
+		owner, err := a.D.Run(30*time.Second, "exec", bname(s), "sh", "-c", "echo $(id -u "+s.osUser()+"):$(id -g "+s.osUser()+")")
+		if err != nil || !ownerRe.MatchString(owner) {
+			return fmt.Errorf("cannot read the %s uid:gid in %s: %q %v", s.osUser(), s.Image, owner, err)
+		}
+		owners[s.Name] = owner
+		if err := a.setupSQL(s, bname(s), repo); err != nil {
+			return err
+		}
+	}
+	if len(p.Migrate) > 0 {
+		env, err := p.Expand(leaseValues(p, "build", hp, nil)) // services without a snapshot and all {portN} are empty here
+		if err != nil {
+			return err
+		}
+		for _, c := range p.Migrate {
+			a.logf("running migrate command from the profile, in %s: %s", repo, strings.Join(c, " "))
+			if err := runHost(c, repo, env, a.Log, a.Stop); err != nil {
+				return wrapErr(err, "migrate %v", c)
+			}
+		}
+	}
+	for _, s := range snap { // stop all, check all, then commit all
+		if _, err := a.D.Run(120*time.Second, "stop", "-t", "60", bname(s)); err != nil {
+			return err
+		}
+		if st, _ := a.D.Run(15*time.Second, "inspect", "-f", "{{.State.OOMKilled}} {{.State.ExitCode}}", bname(s)); st != "false 0" {
+			return fmt.Errorf("service %s did not stop cleanly (oom, exit code: %s): its data directory may be incomplete", s.Name, st)
+		}
+	}
+	for _, s := range snap {
+		if _, err := a.D.Run(300*time.Second, "commit", "--change", "LABEL agentbed.role=golden", "--change", "LABEL agentbed.golden="+key, "--change", "LABEL agentbed.profile="+p.Name,
+			"--change", "LABEL agentbed.service="+s.Name, "--change", "LABEL agentbed.uid="+owners[s.Name], bname(s), tags[s.Name]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// runHost runs a migrate command in the repo with the build instance's env. Output goes to w; the tail is kept for errors.
+// The command runs in its own process group so a timeout or an interrupt kills `go run` and the program it started.
+func runHost(argv []string, dir string, env map[string]string, w io.Writer, stop <-chan struct{}) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	defer cancel()
+	if stop != nil {
+		go func() {
+			select {
+			case <-stop:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+	}
+	c := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	c.Dir = dir
+	c.Env = os.Environ()
+	for k, v := range env {
+		c.Env = append(c.Env, k+"="+v)
+	}
+	c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	c.Cancel = func() error { return syscall.Kill(-c.Process.Pid, syscall.SIGKILL) }
+	c.WaitDelay = 5 * time.Second
+	var tail bytes.Buffer
+	mw := io.MultiWriter(&tail)
+	if w != nil {
+		mw = io.MultiWriter(&tail, w)
+	}
+	c.Stdout, c.Stderr = mw, mw
+	if err := c.Run(); err != nil {
+		select {
+		case <-stop:
+			return errInterrupted
+		default:
+		}
+		lines := strings.Split(strings.TrimSpace(tail.String()), "\n")
+		if len(lines) > 15 {
+			lines = lines[len(lines)-15:]
+		}
+		return fmt.Errorf("%v\n%s", err, strings.Join(lines, "\n"))
+	}
+	return nil
+}
+
+// goldenSet is the golden images of one key of a profile: one per snapshot service.
+type goldenSet struct {
+	newest time.Time
+	refs   []string
+	old    bool // the single-image scheme (agentbed-golden/<profile>): nothing uses these images any more
+}
+
+// pruneRefs picks the images to remove from the sets of one profile: all but the newest `keep` sets, and every set of
+// the old scheme, never one built in the last 24 hours (an Up that has the tags but has not started its containers yet
+// would fail). Pure, so it is unit tested.
+func pruneRefs(sets []*goldenSet, keep int, now time.Time) []string {
+	list := append([]*goldenSet{}, sets...)
+	sort.Slice(list, func(i, j int) bool { return list[i].newest.After(list[j].newest) })
+	var out []string
+	kept := 0
+	for _, s := range list {
+		if !s.old && kept < keep {
+			kept++
+			continue
+		}
+		if now.Sub(s.newest) >= 24*time.Hour {
+			out = append(out, s.refs...)
+		}
+	}
+	return out
+}
+
+// PruneGolden removes the golden images pruneRefs picks; docker refuses images that containers use. It also removes our
+// dangling golden images over a day old: what a rebuilt set leaves behind when its tags move to the new images.
+func (a *App) PruneGolden(keep int) (int, error) {
+	a.D.Run(120*time.Second, "image", "prune", "-f", "--filter", "label=agentbed.golden", "--filter", "until=24h")
+	out, err := a.D.Run(60*time.Second, "image", "ls", "--filter", "label=agentbed.golden", "--format", "{{.Repository}}|{{.Tag}}")
+	if err != nil {
+		return 0, err
+	}
+	byProfile := map[string]map[string]*goldenSet{}
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.Split(line, "|")
+		if len(f) != 2 || f[0] == "" || f[1] == "<none>" {
+			continue
+		}
+		prof := strings.TrimPrefix(f[0], "agentbed-golden/")
+		old := !strings.Contains(prof, "/")
+		if i := strings.Index(prof, "/"); i >= 0 {
+			prof = prof[:i]
+		}
+		ref := f[0] + ":" + f[1]
+		created, err := a.D.Run(30*time.Second, "image", "inspect", "--format", "{{.Created}}", ref)
+		t, perr := time.Parse(time.RFC3339Nano, created)
+		if err != nil || perr != nil {
+			continue
+		}
+		if byProfile[prof] == nil {
+			byProfile[prof] = map[string]*goldenSet{}
+		}
+		s := byProfile[prof][f[1]]
+		if s == nil {
+			s = &goldenSet{old: old}
+			byProfile[prof][f[1]] = s
+		}
+		s.refs = append(s.refs, ref)
+		if t.After(s.newest) {
+			s.newest = t
+		}
+	}
+	n := 0
+	for _, sets := range byProfile {
+		list := make([]*goldenSet, 0, len(sets))
+		for _, s := range sets {
+			list = append(list, s)
+		}
+		for _, ref := range pruneRefs(list, keep, time.Now()) {
+			if _, err := a.D.Run(120*time.Second, "rmi", ref); err == nil {
+				n++
+			}
+		}
+	}
+	return n, nil
+}

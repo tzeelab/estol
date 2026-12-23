@@ -1,0 +1,2 @@
+CREATE TABLE marker (id INT AUTO_INCREMENT PRIMARY KEY, who VARCHAR(50));
+INSERT INTO marker (who) VALUES ('golden');

@@ -1,0 +1,29 @@
+name: pages
+# Publishes site/ to GitHub Pages. Run by hand (Actions > pages > Run workflow) once Pages is enabled for the
+# repository with "Source: GitHub Actions". Not triggered by pushes: a push must not publish anything by itself.
+# Only main can publish. The job that runs repository code (build) can only read; the job that may publish (deploy)
+# runs nothing from the repository. Also restrict the github-pages environment to the main branch in the settings.
+on: workflow_dispatch
+permissions: {contents: read}
+concurrency: {group: pages, cancel-in-progress: false}
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/check_site.py
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with: {path: site}
+  deploy:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions: {pages: write, id-token: write}
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

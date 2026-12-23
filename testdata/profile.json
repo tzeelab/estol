@@ -1,0 +1,13 @@
+{
+  "name": "selftest",
+  "pg_database": "test-db",
+  "databases": ["test-db-e2e"],
+  "init_sql_files": ["testdata/init.sql"],
+  "key_paths": ["testdata"],
+  "ports": 2,
+  "env": {
+    "PG__HOST": "{pg_host}", "PG__PORT": "{pg_port}", "PG__DATABASE": "{pg_database}",
+    "REDIS__ADDR": "{redis_addr}", "SERVER__HTTP__PORT": "{port0}", "SERVER__GRPC__PORT": "{port1}",
+    "E2E_DSN": "{pg_dsn}"
+  }
+}

@@ -1,0 +1,903 @@
+package main
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	mrand "math/rand"
+	"net"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// Labels. They keep the tool's first name, agentbed: a label cannot be changed on a running container or in an image, and
+// an older binary must still see what it made. A container of a lease carries the agentbed.v2.* ones, all of them: any survivor says what the lease should
+// have. They are not the labels older versions used (agentbed.role pg|redis, agentbed.lease ...), so an older binary
+// does not see these containers and cannot take them for broken leases. Golden build containers keep agentbed.role=build
+// and agentbed.expires, which both versions read. A lease of an older version is still listed (and reaped) here.
+const (
+	lRole    = "agentbed.role" // build; pg | redis on leases of older versions
+	lLease   = "agentbed.lease"
+	lExpires = "agentbed.expires" // unix seconds
+	lOwner   = "agentbed.owner"
+	lPorts   = "agentbed.ports"
+	lProfile = "agentbed.profile"
+	lCreated = "agentbed.created"
+	lRedis   = "agentbed.redis" // older versions: 1 when the lease has a redis container
+
+	vLease    = "agentbed.v2.lease"
+	vService  = "agentbed.v2.service"
+	vServices = "agentbed.v2.services" // every service name of the lease, comma separated
+	vExpires  = "agentbed.v2.expires"  // unix seconds
+	vOwner    = "agentbed.v2.owner"    // pid of the `estol run` process, 0 = none
+	vPorts    = "agentbed.v2.ports"    // reserved host ports for the agent's servers
+	vProfile  = "agentbed.v2.profile"
+	vCreated  = "agentbed.v2.created"
+)
+
+type App struct {
+	D         Docker
+	State     string
+	MaxLeases int
+	MaxFixed  bool // ESTOL_MAX (or AGENTBED_MAX) was set: the limit does not depend on the profile
+	VMMiB     int  // memory of the docker VM, 0 when unknown
+	Log       io.Writer
+	Stop      <-chan struct{} // closed when the user interrupts; waits give up and the lease is removed
+	MaxNote   string          // appended to the capacity error: where the limit came from
+}
+
+var (
+	errInterrupted = fmt.Errorf("interrupted")
+	errNoLease     = fmt.Errorf("no such lease")
+)
+
+// SetStop makes ch the interrupt signal: waits give up and running docker calls are killed. Cleanup (Down) ignores it.
+func (a *App) SetStop(ch <-chan struct{}) {
+	a.Stop = ch
+	a.D.Stop = ch
+}
+
+func (a *App) stopped() bool {
+	select {
+	case <-a.Stop:
+		return true
+	default:
+		return false
+	}
+}
+
+func (a *App) logf(f string, v ...any) {
+	if a.Log != nil {
+		fmt.Fprintf(a.Log, "estol: "+f+"\n", v...)
+	}
+}
+
+// SvcState is one container of a lease as docker shows it.
+type SvcState struct {
+	State string
+	Ports map[int]int // container port to host port
+}
+
+// Lease is what `ls` and the reaper see, rebuilt from docker labels.
+type Lease struct {
+	ID       string
+	Profile  string
+	Created  time.Time
+	Expires  time.Time
+	OwnerPID int
+	Ports    []int
+	Want     []string // the services the lease was made with
+	Svc      map[string]*SvcState
+	Legacy   bool // made by a version before services: containers pg and redis
+}
+
+var portMapRe = regexp.MustCompile(`127\.0\.0\.1:(\d+)->(\d+)/tcp`)
+
+const psFmt = `{{.Names}}|{{.Label "agentbed.role"}}|{{.Label "agentbed.lease"}}|{{.Label "agentbed.expires"}}|{{.Label "agentbed.owner"}}|{{.Label "agentbed.ports"}}|{{.Label "agentbed.profile"}}|{{.Label "agentbed.created"}}|{{.Label "agentbed.redis"}}|{{.State}}|{{.Ports}}|` +
+	`{{.Label "agentbed.v2.lease"}}|{{.Label "agentbed.v2.service"}}|{{.Label "agentbed.v2.services"}}|{{.Label "agentbed.v2.expires"}}|{{.Label "agentbed.v2.owner"}}|{{.Label "agentbed.v2.ports"}}|{{.Label "agentbed.v2.profile"}}|{{.Label "agentbed.v2.created"}}`
+
+func atoi(s string) int { n, _ := strconv.Atoi(s); return n }
+
+func unixTime(s string) time.Time {
+	if n := atoi(s); n > 0 {
+		return time.Unix(int64(n), 0)
+	}
+	return time.Time{}
+}
+
+func splitInts(s string) []int {
+	var out []int
+	for _, p := range strings.Split(s, ",") {
+		if n := atoi(p); n > 0 {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// List returns every lease (including half-made ones) and the golden build containers.
+func (a *App) List() (leases []Lease, builds []Lease, err error) {
+	out, err := a.D.Run(60*time.Second, "ps", "-a", "--filter", "name=agentbed-", "--format", psFmt)
+	if err != nil {
+		return nil, nil, err
+	}
+	leases, builds = parsePS(out)
+	return leases, builds, nil
+}
+
+// parsePS reads `docker ps --format psFmt` lines. Pure, so it is unit tested.
+func parsePS(out string) (leases []Lease, builds []Lease) {
+	m := map[string]*Lease{}
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.Split(line, "|")
+		if len(f) != 19 || !strings.HasPrefix(f[0], "agentbed-") {
+			continue
+		}
+		name, role := f[0], f[1]
+		// a lease container made from a golden image inherits the image's labels (agentbed.role=build of the container it
+		// was committed from) unless it overrides them: the v2 lease label decides first
+		if role == "build" && f[11] == "" {
+			builds = append(builds, Lease{ID: name, Expires: unixTime(f[3])})
+			continue
+		}
+		var id, svc, prof, owner, created, expires, ports, services string
+		legacy := false
+		switch {
+		case f[11] != "":
+			id, svc, services, expires, owner, ports, prof, created = f[11], f[12], f[13], f[14], f[15], f[16], f[17], f[18]
+		case (role == "pg" || role == "redis") && f[2] != "":
+			id, svc, expires, owner, ports, prof, created, legacy = f[2], role, f[3], f[4], f[5], f[6], f[7], true
+			if role == "pg" { // only this container carries the flag
+				services = "pg"
+				if f[8] == "1" {
+					services = "pg,redis"
+				}
+			}
+		default:
+			continue
+		}
+		l := m[id]
+		if l == nil {
+			l = &Lease{ID: id, Svc: map[string]*SvcState{}, Legacy: legacy}
+			m[id] = l
+		}
+		if l.Profile == "" {
+			l.Profile = prof
+		}
+		if l.Created.IsZero() {
+			l.Created = unixTime(created)
+		}
+		if l.Expires.IsZero() {
+			l.Expires = unixTime(expires)
+		}
+		if l.OwnerPID == 0 {
+			l.OwnerPID = atoi(owner)
+		}
+		if len(l.Ports) == 0 {
+			l.Ports = splitInts(ports)
+		}
+		if len(l.Want) == 0 && services != "" {
+			l.Want = strings.Split(services, ",")
+		}
+		st := &SvcState{State: f[9], Ports: map[int]int{}}
+		for _, mm := range portMapRe.FindAllStringSubmatch(f[10], -1) {
+			st.Ports[atoi(mm[2])] = atoi(mm[1])
+		}
+		l.Svc[svc] = st
+	}
+	for _, l := range m {
+		if l.Legacy && len(l.Want) == 0 { // only the redis container is left: the lease is broken
+			l.Want = []string{"pg"}
+		}
+		leases = append(leases, *l)
+	}
+	sort.Slice(leases, func(i, j int) bool { return leases[i].ID < leases[j].ID })
+	return leases, builds
+}
+
+// problem is the first service of the lease that is missing or not running, "" when all run.
+func (l Lease) problem() string {
+	for _, w := range l.Want {
+		st := l.Svc[w]
+		switch {
+		case st == nil:
+			return w + " container is missing"
+		case st.State != "running":
+			return w + " is " + st.State
+		}
+	}
+	return ""
+}
+
+// Port is the host port of the service's first container port (the lowest), 0 when unknown.
+func (l Lease) Port(name string) int {
+	st := l.Svc[name]
+	if st == nil {
+		return 0
+	}
+	best, port := 1<<30, 0
+	for cp, hp := range st.Ports {
+		if cp < best {
+			best, port = cp, hp
+		}
+	}
+	return port
+}
+
+// hostPorts are all host ports the lease's containers publish.
+func (l Lease) hostPorts() []int {
+	var out []int
+	for _, st := range l.Svc {
+		for _, hp := range st.Ports {
+			out = append(out, hp)
+		}
+	}
+	sort.Ints(out)
+	return out
+}
+
+// servicePorts is the "pg:41001 redis:41002" text of `ls`.
+func (l Lease) servicePorts() string {
+	names := make([]string, 0, len(l.Svc))
+	for n := range l.Svc {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	var parts []string
+	for _, n := range names {
+		var hp []string
+		cps := make([]int, 0, len(l.Svc[n].Ports))
+		for cp := range l.Svc[n].Ports {
+			cps = append(cps, cp)
+		}
+		sort.Ints(cps)
+		for _, cp := range cps {
+			hp = append(hp, strconv.Itoa(l.Svc[n].Ports[cp]))
+		}
+		parts = append(parts, n+":"+strings.Join(hp, "/"))
+	}
+	return strings.Join(parts, " ")
+}
+
+// state is "running" when every service runs, else the first problem.
+func (l Lease) state() string {
+	if p := l.problem(); p != "" {
+		return p
+	}
+	return "running"
+}
+
+// shouldReap decides whether a lease is dead. Pure, so it is unit tested.
+func shouldReap(l Lease, now time.Time, alive func(int) bool) (bool, string) {
+	// The TTL is the backstop for leases nobody owns (`up`) or whose owner died. A live owner keeps its lease past the
+	// TTL (a long suite), up to a day, in case the pid was reused by another process.
+	if !l.Expires.IsZero() && now.After(l.Expires) && (l.OwnerPID <= 0 || !alive(l.OwnerPID) || now.After(l.Expires.Add(24*time.Hour))) {
+		return true, "expired"
+	}
+	young := now.Sub(l.Created) < 2*time.Minute
+	if l.OwnerPID > 0 && !young && !alive(l.OwnerPID) {
+		return true, "owner process is gone"
+	}
+	if p := l.problem(); p != "" && !young {
+		return true, p
+	}
+	return false, ""
+}
+
+func pidAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	err := syscall.Kill(pid, 0)
+	return err == nil || err == syscall.EPERM
+}
+
+// Reap removes dead leases and expired build containers. It returns the ids removed.
+func (a *App) Reap(now time.Time) ([]string, error) {
+	leases, builds, err := a.List()
+	if err != nil {
+		return nil, err
+	}
+	var gone []string
+	for _, l := range leases {
+		if ok, why := shouldReap(l, now, pidAlive); ok {
+			a.logf("reaping lease %s (%s)", l.ID, why)
+			if err := a.Down(l.ID); err != nil && err != errNoLease {
+				a.logf("could not remove %s: %v", l.ID, err)
+				continue
+			}
+			gone = append(gone, l.ID)
+		}
+	}
+	for _, b := range builds {
+		if now.After(b.Expires) {
+			a.cleanup().Run(60*time.Second, "rm", "-f", "-v", b.ID)
+			gone = append(gone, b.ID)
+		}
+	}
+	return gone, nil
+}
+
+// cleanup is docker without the interrupt signal: removing what we made must still work after Ctrl-C.
+func (a *App) cleanup() Docker {
+	d := a.D
+	d.Stop = nil
+	return d
+}
+
+var idRe = regexp.MustCompile(`^[0-9a-f]{8}$`)
+
+func svcContainer(id, svc string) string { return "agentbed-" + id + "-" + svc }
+
+// Down removes every container of a lease, with their volumes. errNoLease when there was nothing to remove.
+func (a *App) Down(id string) error {
+	if !idRe.MatchString(id) {
+		return fmt.Errorf("lease id %q is not 8 hex characters", id)
+	}
+	d := a.cleanup()
+	out, err := d.Run(60*time.Second, "ps", "-a", "--filter", "name=agentbed-"+id+"-", "--format", "{{.Names}}")
+	if err != nil {
+		return err
+	}
+	var names []string
+	for _, n := range strings.Fields(out) {
+		if strings.HasPrefix(n, "agentbed-"+id+"-") { // the filter is a substring match
+			names = append(names, n)
+		}
+	}
+	if len(names) == 0 {
+		return errNoLease
+	}
+	_, err = d.Run(120*time.Second, append([]string{"rm", "-f", "-v"}, names...)...)
+	return err
+}
+
+// Find returns the lease with this id, or nil.
+func (a *App) Find(id string) (*Lease, error) {
+	ls, _, err := a.List()
+	if err != nil {
+		return nil, err
+	}
+	for i := range ls {
+		if ls[i].ID == id {
+			return &ls[i], nil
+		}
+	}
+	return nil, nil
+}
+
+// lostReason says why a lease no longer works; "" when it looks healthy.
+func lostReason(l *Lease) string {
+	if l == nil {
+		return "the lease is gone (expired, removed by gc or down, or the docker VM restarted)"
+	}
+	if p := l.problem(); p != "" {
+		return "its " + p + " (out of memory? docker VM restarted?)"
+	}
+	return ""
+}
+
+type UpOpts struct {
+	Profile  Profile
+	RepoDir  string
+	TTL      time.Duration
+	OwnerPID int
+	Wait     time.Duration // how long to wait for capacity
+}
+
+// SvcInfo is one service of a lease in the JSON `up --json` prints.
+type SvcInfo struct {
+	Kind  string         `json:"kind"`
+	Port  int            `json:"port"`
+	Addr  string         `json:"addr"`
+	DSN   string         `json:"dsn,omitempty"`
+	Ports map[string]int `json:"ports,omitempty"` // generic: port name to host port
+}
+
+type Result struct {
+	ID       string             `json:"id"`
+	Profile  string             `json:"profile"`
+	PGPort   int                `json:"pg_port"`    // port of the service named pg, 0 if none (kept for older readers)
+	Redis    int                `json:"redis_port"` // port of the service named redis, 0 if none (kept for older readers)
+	Ports    []int              `json:"ports"`
+	Expires  time.Time          `json:"expires"`
+	Env      map[string]string  `json:"env"`
+	Services map[string]SvcInfo `json:"services"`
+}
+
+// portFree is true when nothing listens on p. A server that binds all interfaces (":p") is a different socket from
+// 127.0.0.1:p, and on macOS a loopback bind succeeds beside a wildcard holder, so both are tried.
+func portFree(p int) bool {
+	for _, addr := range []string{":", "127.0.0.1:"} {
+		l, err := net.Listen("tcp", addr+strconv.Itoa(p))
+		if err != nil {
+			return false
+		}
+		l.Close()
+	}
+	return true
+}
+
+// freePortIn picks a random free port in [lo, lo+n) that is not in used.
+func freePortIn(used map[int]bool, lo, n int) (int, error) {
+	for i := 0; i < 300; i++ {
+		p := lo + mrand.Intn(n)
+		if !used[p] && portFree(p) {
+			return p, nil
+		}
+	}
+	return 0, fmt.Errorf("no free port in %d-%d", lo, lo+n-1)
+}
+
+func freePort(used map[int]bool) (int, error) { return freePortIn(used, 41000, 8000) }
+
+func newID() string {
+	b := make([]byte, 4)
+	rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+// freshID draws ids from gen until one is not the id of a listed lease: Down removes by id prefix, so a failed run must
+// never share its id with a live lease.
+func freshID(leases []Lease, gen func() string) (string, error) {
+	taken := map[string]bool{}
+	for _, l := range leases {
+		taken[l.ID] = true
+	}
+	for i := 0; i < 100; i++ {
+		if id := gen(); !taken[id] {
+			return id, nil
+		}
+	}
+	return "", fmt.Errorf("no unused lease id after 100 draws")
+}
+
+// limit is how many leases may exist when `p` asks for one more: ESTOL_MAX if set, else what the VM's memory holds
+// at the memory this profile's services may use.
+func (a *App) limit(p Profile) int {
+	if a.MaxFixed || a.VMMiB == 0 {
+		return a.MaxLeases
+	}
+	return defaultMaxFor(a.VMMiB, leaseWeightMiB(p))
+}
+
+// checkImages fails, naming every image at once, when a service's image is not in the daemon. Leases never pull: that
+// would hold the admission lock for minutes and fetch whatever a profile names.
+func (a *App) checkImages(p Profile) error {
+	var missing []string
+	seen := map[string]bool{}
+	for _, s := range p.Svcs {
+		if seen[s.Image] {
+			continue
+		}
+		seen[s.Image] = true
+		if _, err := a.D.Run(30*time.Second, "image", "inspect", "--format", "{{.Id}}", s.Image); err != nil {
+			if !strings.Contains(err.Error(), "No such image") { // an interrupt, a timeout, a daemon error: not "missing"
+				return wrapErr(err, "checking image %s", s.Image)
+			}
+			missing = append(missing, "  "+a.D.PullHint(s.Image))
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("%d image(s) are not present in %s; run:\n%s", len(missing), a.D.Where(), strings.Join(missing, "\n"))
+	}
+	return nil
+}
+
+// volumeTmpfs lists the paths the image declares as VOLUME that `covered` does not mount: left alone, docker backs each
+// with an anonymous disk volume that outlives nothing useful and fills the VM.
+func (a *App) volumeTmpfs(image string, covered []string) []string {
+	out, err := a.D.Run(30*time.Second, "image", "inspect", "--format", "{{json .Config.Volumes}}", image)
+	if err != nil {
+		return nil
+	}
+	var vols map[string]json.RawMessage
+	if json.Unmarshal([]byte(out), &vols) != nil {
+		return nil
+	}
+	var paths []string
+	for v := range vols {
+		skip := false
+		for _, c := range covered {
+			skip = skip || c == v
+		}
+		if !skip && pathRe.MatchString(v) {
+			paths = append(paths, v)
+		}
+	}
+	sort.Strings(paths)
+	return paths
+}
+
+// Up creates a lease: golden images, admission, containers, readiness, env.
+func (a *App) Up(o UpOpts) (*Result, error) {
+	p := o.Profile
+	t0 := time.Now()
+	if err := a.checkImages(p); err != nil {
+		return nil, err
+	}
+	golden, err := a.EnsureGolden(p, o.RepoDir)
+	if err != nil {
+		return nil, err
+	}
+	owners := map[string]string{}
+	for _, s := range p.snapshotSvcs() {
+		owner, err := a.D.Run(30*time.Second, "image", "inspect", "--format", `{{index .Config.Labels "agentbed.uid"}}`, golden[s.Name])
+		if err != nil || !ownerRe.MatchString(owner) {
+			return nil, fmt.Errorf("golden image %s has no %s uid label (%q): remove it with docker rmi and retry", golden[s.Name], s.osUser(), owner)
+		}
+		owners[s.Name] = owner
+	}
+	extra := map[string][]string{} // tmpfs for the VOLUME paths of each service's image
+	for _, s := range p.Svcs {
+		covered := append([]string{}, s.Tmpfs...)
+		img := s.Image
+		if s.snapshot() {
+			covered, img = append(covered, s.dataDir()), golden[s.Name]
+		}
+		extra[s.Name] = a.volumeTmpfs(img, covered)
+	}
+	lk, err := LockFile(a.State+"/admit.lock", 2*time.Minute, a.Stop)
+	if err != nil {
+		return nil, err
+	}
+	locked := true
+	defer func() {
+		if locked {
+			lk.Unlock()
+		}
+	}()
+	deadline := time.Now().Add(o.Wait)
+	limit := a.limit(p)
+	var leases []Lease
+	for {
+		a.Reap(time.Now()) // every pass: a waiter frees what died or expired while it waited
+		leases, _, err = a.List()
+		if err != nil {
+			return nil, err
+		}
+		if len(leases) < limit {
+			break
+		}
+		if a.stopped() {
+			return nil, errInterrupted
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("no capacity: %d of %d leases in use (estol ls shows who holds them; wait with --wait, or estol gc)%s", len(leases), limit, a.MaxNote)
+		}
+		lk.Unlock()
+		time.Sleep(2 * time.Second)
+		if lk, err = LockFile(a.State+"/admit.lock", 2*time.Minute, a.Stop); err != nil {
+			locked = false
+			return nil, err
+		}
+	}
+	used := map[int]bool{}
+	for _, l := range leases {
+		for _, q := range append(l.hostPorts(), l.Ports...) {
+			used[q] = true
+		}
+	}
+	var ports []int
+	for i := 0; i < p.Ports; i++ {
+		q, err := freePort(used)
+		if err != nil {
+			return nil, err
+		}
+		used[q] = true
+		ports = append(ports, q)
+	}
+	svcs := make([]Svc, len(p.Svcs)) // ports the profile leaves to estol (0) are picked now, free on the host and not used by a lease
+	for i, s := range p.Svcs {
+		r, err := s.resolve(func() (int, error) {
+			q, err := freePort(used)
+			used[q] = true
+			return q, err
+		})
+		if err != nil {
+			return nil, err
+		}
+		svcs[i] = r
+	}
+	p.Svcs = svcs
+	id, err := freshID(leases, newID)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	names := make([]string, len(p.Svcs))
+	for i, s := range p.Svcs {
+		names[i] = s.Name
+	}
+	for _, s := range p.Svcs {
+		labels := []string{vLease + "=" + id, vService + "=" + s.Name, vServices + "=" + strings.Join(names, ","), vProfile + "=" + p.Name,
+			vCreated + "=" + strconv.FormatInt(now.Unix(), 10), vExpires + "=" + strconv.FormatInt(now.Add(o.TTL).Unix(), 10),
+			vOwner + "=" + strconv.Itoa(o.OwnerPID), vPorts + "=" + joinInts(ports)}
+		if _, err := a.D.Run(120*time.Second, runArgs(s, svcContainer(id, s.Name), golden[s.Name], owners[s.Name], labels, extra[s.Name])...); err != nil {
+			a.Down(id)
+			return nil, wrapErr(err, "service %s", s.Name)
+		}
+	}
+	lk.Unlock()
+	locked = false
+
+	res, err := a.finish(p, id, ports, now.Add(o.TTL))
+	if err != nil {
+		a.Down(id)
+		return nil, err
+	}
+	var parts []string
+	for _, s := range p.Svcs {
+		parts = append(parts, fmt.Sprintf("%s :%s", s.Name, res.Env["ESTOL_"+strings.ToUpper(s.Name)+"_PORT"]))
+	}
+	a.logf("lease %s ready in %.2fs (%s) on %s", id, time.Since(t0).Seconds(), strings.Join(parts, ", "), a.D.Where())
+	return res, nil
+}
+
+// runArgs is the docker run command of one service of a lease. golden is the image of a snapshot service.
+func runArgs(s Svc, name, golden, owner string, labels, volumes []string) []string {
+	pids := "512"
+	if s.Kind == "redis" {
+		pids = "128"
+	}
+	run := []string{"run", "-d", "--pull", "never", "--name", name, "--memory", s.Memory, "--pids-limit", pids,
+		"--label", lRole + "=svc"} // overrides agentbed.role=build, which a golden image carries from its build container
+	for _, l := range labels {
+		run = append(run, "--label", l)
+	}
+	for _, cp := range s.cports() {
+		if s.picked[cp.Name] {
+			run = append(run, "-p", fmt.Sprintf("127.0.0.1:%d:%d", cp.Port, cp.Port))
+		} else {
+			run = append(run, "-p", "127.0.0.1::"+strconv.Itoa(cp.Port))
+		}
+	}
+	for _, v := range volumes {
+		run = append(run, "--tmpfs", v+":rw,size="+tmpfsSize(s.Memory))
+	}
+	if s.snapshot() {
+		ids := strings.Split(owner, ":")
+		run = append(run, "--user", s.osUser(), "--entrypoint", "sh",
+			"--tmpfs", s.dataDir()+":rw,uid="+ids[0]+",gid="+ids[1]+",mode=700,size="+tmpfsSize(s.Memory))
+		quoted := make([]string, len(s.Args))
+		for i, x := range s.Args {
+			quoted[i] = shq(x)
+		}
+		server := "postgres -D " + s.dataDir()
+		if s.Kind == "mysql" {
+			server = "mysqld --datadir=" + s.dataDir()
+		}
+		script := "cp -a /golden/. " + s.dataDir() + "/ && exec " + server + " " + strings.Join(quoted, " ")
+		return append(run, golden, "-c", script)
+	}
+	for _, t := range s.Tmpfs {
+		run = append(run, "--tmpfs", t)
+	}
+	keys := make([]string, 0, len(s.Env))
+	for k := range s.Env {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		v, _ := s.selfValue(s.Env[k])
+		run = append(run, "-e", k+"="+v)
+	}
+	return append(append(run, s.Image), s.selfArgs(s.Command)...)
+}
+
+func joinInts(v []int) string {
+	s := make([]string, len(v))
+	for i, x := range v {
+		s[i] = strconv.Itoa(x)
+	}
+	return strings.Join(s, ",")
+}
+
+func hostPort(d Docker, name, inner string) (int, error) {
+	out, err := d.Run(30*time.Second, "port", name, inner)
+	if err != nil {
+		return 0, err
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if i := strings.LastIndex(line, ":"); i >= 0 && !strings.HasPrefix(line, "[") {
+			if n := atoi(strings.TrimSpace(line[i+1:])); n > 0 {
+				return n, nil
+			}
+		}
+	}
+	return 0, fmt.Errorf("no published port for %s %s: %q", name, inner, out)
+}
+
+// servicePorts reads the host port docker gave each container port of a running service.
+func (a *App) servicePorts(s Svc, name string) (map[int]int, error) {
+	m := map[int]int{}
+	for _, cp := range s.cports() {
+		hp, err := hostPort(a.D, name, strconv.Itoa(cp.Port)+"/tcp")
+		if err != nil {
+			if err == errInterrupted {
+				return nil, err
+			}
+			return nil, fmt.Errorf("service %s: %v%s", s.Name, err, a.diagnose(name))
+		}
+		m[cp.Port] = hp
+	}
+	return m, nil
+}
+
+// diagnose says how a container ended: state, OOM kill, exit code and the last log lines.
+func (a *App) diagnose(name string) string {
+	st, _ := a.D.Run(15*time.Second, "inspect", "-f", "{{.State.Status}} oom={{.State.OOMKilled}} exit={{.State.ExitCode}}", name)
+	logs, _ := a.D.Run(20*time.Second, "logs", "--tail", "15", name)
+	return fmt.Sprintf(" (container %s: %s)\n%s", name, st, logs)
+}
+
+var errSiblingFailed = fmt.Errorf("another service failed")
+
+// wrapErr adds context to err but passes an interrupt through unchanged: the callers decide the exit code (128 + signal)
+// by comparing with errInterrupted.
+func wrapErr(err error, format string, a ...any) error {
+	if err == errInterrupted {
+		return err
+	}
+	return fmt.Errorf(format+": %w", append(a, err)...)
+}
+
+// ready is one probe: nil when the service answers, else why not (kept for the timeout message: a probe that can never
+// pass, such as a ready_cmd whose binary is not in the image, must not look like a slow start).
+func (a *App) ready(s Svc, name string, hp map[int]int) error {
+	switch s.Kind {
+	case "postgres":
+		_, err := a.D.Run(15*time.Second, "exec", name, "pg_isready", "-h", "127.0.0.1", "-U", s.User, "-d", s.Database)
+		return err
+	case "mysql":
+		// a TCP login with the root password: the temporary server of the image's entrypoint has no TCP and no password
+		_, err := a.D.Run(15*time.Second, "exec", "-e", "MYSQL_PWD="+s.Password, name, "mysql", "--protocol=tcp", "-h127.0.0.1", "-uroot", "-e", "SELECT 1")
+		return err
+	}
+	if len(s.ReadyCmd) > 0 {
+		_, err := a.D.Run(15*time.Second, append([]string{"exec", name}, s.selfArgs(s.ReadyCmd)...)...)
+		return err
+	}
+	cp := s.cports()[0].Port
+	if s.ReadyPort != "" {
+		cp = s.Ports[s.ReadyPort]
+	}
+	return tcpProbe("127.0.0.1:" + strconv.Itoa(hp[cp]))
+}
+
+// waitReady polls until the service answers, its container stops, the timeout passes, the user interrupts or abort closes.
+func (a *App) waitReady(s Svc, name string, hp map[int]int, timeout time.Duration, abort <-chan struct{}) error {
+	start := time.Now()
+	deadline := start.Add(timeout)
+	var last error
+	for {
+		if last = a.ready(s, name, hp); last == nil {
+			return nil
+		}
+		if a.stopped() {
+			return errInterrupted
+		}
+		select {
+		case <-abort:
+			return errSiblingFailed
+		default:
+		}
+		if st, _ := a.D.Run(15*time.Second, "inspect", "-f", "{{.State.Status}}", name); st != "" && st != "running" {
+			return fmt.Errorf("service %s (%s) stopped%s", s.Name, s.Kind, a.diagnose(name))
+		}
+		if time.Now().After(deadline) {
+			hint := ""
+			if s.Kind == "generic" {
+				hint = "; raise ready_timeout if it is only slow"
+			}
+			return fmt.Errorf("service %s (%s, %s) not ready after %s%s; last probe: %v%s", s.Name, s.Kind, s.Image, timeout, hint, last, a.diagnose(name))
+		}
+		// poll fast at first (postgres is ready in 0.3 s), then ease off: each exec probe of a heavy tool (rabbitmq-diagnostics,
+		// mongosh) starts a process in the container's memory cgroup, and one every 50 ms can starve the service it waits for
+		switch el := time.Since(start); {
+		case el < time.Second:
+			time.Sleep(50 * time.Millisecond)
+		case el < 5*time.Second:
+			time.Sleep(250 * time.Millisecond)
+		default:
+			time.Sleep(500 * time.Millisecond)
+		}
+	}
+}
+
+// waitAll waits for every service at once and stops the others as soon as one fails.
+func (a *App) waitAll(svcs []Svc, name func(Svc) string, hp map[string]map[int]int, timeout func(Svc) time.Duration) error {
+	abort := make(chan struct{})
+	var once sync.Once
+	errs := make(chan error, len(svcs))
+	for _, s := range svcs {
+		go func(s Svc) {
+			err := a.waitReady(s, name(s), hp[s.Name], timeout(s), abort)
+			if err != nil {
+				once.Do(func() { close(abort) })
+			}
+			errs <- err
+		}(s)
+	}
+	var first error
+	for range svcs {
+		if err := <-errs; err != nil && err != errSiblingFailed && first == nil {
+			first = err
+		}
+	}
+	return first
+}
+
+func (a *App) finish(p Profile, id string, ports []int, exp time.Time) (*Result, error) {
+	hp := map[string]map[int]int{}
+	for _, s := range p.Svcs {
+		m, err := a.servicePorts(s, svcContainer(id, s.Name))
+		if err != nil {
+			return nil, err
+		}
+		hp[s.Name] = m
+	}
+	err := a.waitAll(p.Svcs, func(s Svc) string { return svcContainer(id, s.Name) }, hp, func(s Svc) time.Duration { return time.Duration(s.ReadyTimeout) * time.Second })
+	if err != nil {
+		return nil, err
+	}
+	vals := leaseValues(p, id, hp, ports)
+	env, err := p.Expand(vals)
+	if err != nil {
+		return nil, err
+	}
+	env["ESTOL_LEASE"] = id
+	res := &Result{ID: id, Profile: p.Name, Ports: ports, Expires: exp, Env: env, Services: map[string]SvcInfo{}}
+	for _, s := range p.Svcs {
+		for k, v := range s.agentEnv(hp[s.Name]) {
+			env[k] = v
+		}
+		v := s.values(hp[s.Name])
+		info := SvcInfo{Kind: s.Kind, Port: atoi(v[s.Name+"_port"]), Addr: v[s.Name+"_addr"], DSN: v[s.Name+"_dsn"]}
+		if s.Kind == "generic" {
+			info.Ports = map[string]int{}
+			for _, np := range s.cports() {
+				info.Ports[np.Name] = hp[s.Name][np.Port]
+			}
+		}
+		res.Services[s.Name] = info
+		if s.Name == "pg" && s.Kind == "postgres" {
+			res.PGPort = info.Port
+		}
+		if s.Name == "redis" && s.Kind == "redis" {
+			res.Redis = info.Port
+		}
+	}
+	for i, q := range ports {
+		env["ESTOL_PORT"+strconv.Itoa(i)] = strconv.Itoa(q)
+	}
+	withLegacyNames(env) // AGENTBED_LEASE, AGENTBED_PORT<n>, AGENTBED_<SERVICE>_*: older scripts and binaries read these
+	return res, nil
+}
+
+// leaseValues are the placeholder values: a service missing from hp (during a golden build, the services without a
+// snapshot) and the ports not reserved (all of them during a build) are empty.
+func leaseValues(p Profile, id string, hp map[string]map[int]int, ports []int) map[string]string {
+	v := map[string]string{"lease": id}
+	for _, s := range p.Svcs {
+		for k, x := range s.values(hp[s.Name]) {
+			v[k] = x
+		}
+	}
+	for i := 0; i < 8; i++ {
+		v["port"+strconv.Itoa(i)] = ""
+		if i < len(ports) {
+			v["port"+strconv.Itoa(i)] = strconv.Itoa(ports[i])
+		}
+	}
+	return v
+}
+
+var ownerRe = regexp.MustCompile(`^[0-9]+:[0-9]+$`)

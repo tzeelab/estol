@@ -1,0 +1,719 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"os/signal"
+	"sort"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"text/tabwriter"
+	"time"
+	"unsafe"
+)
+
+const usageText = `estol (Catalan for a fleet, said es-TOL): isolated Postgres, MySQL, Redis and other containers plus ports per agent, for parallel e2e tests.
+
+  estol run  [flags] -- COMMAND ARGS   lease, run the command with the lease's env, release (exit code = the command's)
+  estol up   [flags]                   create a lease, print env (--json for JSON); release with 'down' or let the TTL do it
+  estol down ID... | --all             remove leases
+  estol ls                             list leases
+  estol gc                             remove expired or orphaned leases, prune old golden images
+  estol golden [flags]                 build (or find) the golden image for the profile
+  estol doctor                         check docker, the VM size and the images
+  estol check [--profile FILE]         read the profile without docker: services, placeholders, the env a lease would get
+  estol version                        print the version (also -v, --version)
+
+Common flags: --profile FILE (default: .estol.json, else .agentbed.json, found upwards)
+  --context DOCKER_CONTEXT (env ESTOL_CONTEXT) or --host unix://SOCKET (env ESTOL_DOCKER_HOST); neither: docker_host
+  of the config file (ESTOL_CONFIG, else ~/.config/estol/config.json or ~/.config/agentbed/config.json), else the current docker context
+Env: ESTOL_MAX (max leases; default: sized from the docker VM memory, at most 12), ESTOL_STATE (lock dir). Exit 125 = estol itself failed.
+Every ESTOL_* name is also read, and every variable given to a command is also set, under its old name AGENTBED_*.
+`
+
+type common struct {
+	profile, context, host string
+}
+
+func addCommon(fs *flag.FlagSet) *common {
+	c := &common{}
+	fs.StringVar(&c.profile, "profile", "", "profile file")
+	fs.StringVar(&c.context, "context", "", "docker context (env ESTOL_CONTEXT)")
+	fs.StringVar(&c.host, "host", "", "docker daemon address, unix://PATH or tcp://127.0.0.1:PORT (env ESTOL_DOCKER_HOST; default: docker_host of the config file, else the current docker context)")
+	return c
+}
+
+func (c *common) app(log io.Writer) (*App, error) {
+	st, err := StateDir()
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := LoadConfig()
+	if err != nil {
+		return nil, err
+	}
+	envCtx, envHost := daemonFromEnv()
+	dctx, host, err := resolveDaemon(c.context, c.host, envCtx, envHost, cfg.DockerHost)
+	if err != nil {
+		return nil, err
+	}
+	inherited, err := inheritedHost(dctx, host)
+	if err != nil {
+		return nil, err
+	}
+	a := &App{D: Docker{Context: dctx, Host: host, Inherited: inherited}, State: st, Log: log}
+	if _, err := exec.LookPath("docker"); err != nil {
+		return nil, fmt.Errorf("docker CLI not found on PATH: install Docker Engine, Docker Desktop, colima or OrbStack")
+	}
+	info, err := a.D.Run(30*time.Second, "info", "--format", "{{.ServerVersion}}|{{.MemTotal}}")
+	if err != nil {
+		hint := ""
+		if cfg.StartHint != "" && host != "" && host == cfg.DockerHost { // only for the daemon the config describes
+			hint = "\n  " + cfg.StartHint
+		}
+		return nil, fmt.Errorf("cannot reach docker (%s): %v%s", a.D.Where(), err, hint)
+	}
+	a.VMMiB = atoi(strings.Split(info, "|")[1]) >> 20
+	if v := Env("MAX"); v != "" {
+		if a.MaxLeases = atoi(v); a.MaxLeases < 1 {
+			return nil, fmt.Errorf("ESTOL_MAX (or AGENTBED_MAX) must be a positive number")
+		}
+		a.MaxFixed = true
+	} else {
+		// no explicit limit: size it from the docker VM's memory, so ten agents cannot overcommit a small VM
+		a.MaxLeases = defaultMax(a.VMMiB)
+		a.MaxNote = fmt.Sprintf("; the limit was sized from the docker VM's %d MiB, set ESTOL_MAX to change it", a.VMMiB)
+	}
+	return a, nil
+}
+
+const (
+	leaseBudgetMiB = 400 // between the measured average (about 250 with ten at once) and the heaviest single lease (about 470)
+	vmReserveMiB   = 600
+)
+
+// leaseWeightMiB is what one lease of the profile is budgeted: leaseBudgetMiB (measured on a Postgres of 768m and a
+// Redis of 128m, 896 MiB of limits) scaled by the memory limits of the profile's services, never below that.
+func leaseWeightMiB(p Profile) int {
+	sum := 0
+	for _, s := range p.Svcs {
+		sum += memoryMiB(s.Memory)
+	}
+	if w := sum * leaseBudgetMiB / 896; w > leaseBudgetMiB {
+		return w
+	}
+	return leaseBudgetMiB
+}
+
+// defaultMax is the lease limit when ESTOL_MAX is not set: what the docker VM's memory can hold, 1 to 12.
+func defaultMax(vmMiB int) int { return defaultMaxFor(vmMiB, leaseBudgetMiB) }
+
+func defaultMaxFor(vmMiB, weightMiB int) int {
+	n := (vmMiB - vmReserveMiB) / weightMiB
+	if n < 1 {
+		return 1
+	}
+	if n > 12 {
+		return 12
+	}
+	return n
+}
+
+// resolveDaemon picks the docker daemon: a flag beats the environment variable of the other kind, --host and --context
+// (or their two variables) together are an error, and the config file's docker_host is the default.
+func resolveDaemon(flagCtx, flagHost, envCtx, envHost, cfgHost string) (ctx, host string, err error) {
+	ctx, host = flagCtx, flagHost
+	if ctx != "" && host != "" {
+		return "", "", fmt.Errorf("--host and --context both given: use one")
+	}
+	if ctx == "" && host == "" {
+		ctx, host = envCtx, envHost
+		if ctx != "" && host != "" {
+			return "", "", fmt.Errorf("ESTOL_CONTEXT and ESTOL_DOCKER_HOST (or AGENTBED_CONTEXT and AGENTBED_DOCKER_HOST) are both set: unset one")
+		}
+	}
+	if ctx == "" && host == "" {
+		host = cfgHost
+	}
+	if host != "" {
+		if err := ValidateHost(host); err != nil {
+			return "", "", err
+		}
+	}
+	return ctx, host, nil
+}
+
+// daemonFromEnv is the daemon the environment selects: the ESTOL_ pair when either of its two variables is set, else the
+// AGENTBED_ pair. The two families are not mixed: a leftover ESTOL_ variable must not combine with an old outer run's
+// AGENTBED_ one into a false "both set" error, and one family wins as a whole.
+func daemonFromEnv() (ctx, host string) {
+	if c, h := os.Getenv("ESTOL_CONTEXT"), os.Getenv("ESTOL_DOCKER_HOST"); c != "" || h != "" {
+		return c, h
+	}
+	return os.Getenv("AGENTBED_CONTEXT"), os.Getenv("AGENTBED_DOCKER_HOST")
+}
+
+// leaseIDsFromEnv are the lease ids the environment names: ESTOL_LEASE first, then AGENTBED_LEASE when it differs.
+func leaseIDsFromEnv() []string {
+	var ids []string
+	for _, v := range []string{os.Getenv("ESTOL_LEASE"), os.Getenv("AGENTBED_LEASE")} {
+		if v != "" && (len(ids) == 0 || ids[0] != v) {
+			ids = append(ids, v)
+		}
+	}
+	return ids
+}
+
+// withLease sets both lease variables of env to id.
+func withLease(env []string, id string) []string {
+	out := make([]string, 0, len(env)+2)
+	for _, e := range env {
+		if !strings.HasPrefix(e, "ESTOL_LEASE=") && !strings.HasPrefix(e, "AGENTBED_LEASE=") {
+			out = append(out, e)
+		}
+	}
+	return append(out, "ESTOL_LEASE="+id, "AGENTBED_LEASE="+id)
+}
+
+// isDaemonVar says whether the environment entry e selects the docker daemon of the tool, under either name.
+func isDaemonVar(e string) bool {
+	for _, p := range []string{"ESTOL_CONTEXT=", "ESTOL_DOCKER_HOST=", "AGENTBED_CONTEXT=", "AGENTBED_DOCKER_HOST="} {
+		if strings.HasPrefix(e, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// withDaemon gives a command that runs estol again (a nested estol run, or an older agentbed binary) the daemon this one
+// chose, through the tool's own variables under both names; DOCKER_HOST and DOCKER_CONTEXT are not touched.
+func withDaemon(env []string, d Docker) []string {
+	if d.Host == "" && d.Context == "" {
+		return env
+	}
+	out := make([]string, 0, len(env)+1)
+	for _, e := range env {
+		if !isDaemonVar(e) {
+			out = append(out, e)
+		}
+	}
+	if d.Host != "" {
+		return append(out, "ESTOL_DOCKER_HOST="+d.Host, "AGENTBED_DOCKER_HOST="+d.Host)
+	}
+	return append(out, "ESTOL_CONTEXT="+d.Context, "AGENTBED_CONTEXT="+d.Context)
+}
+
+func fail(err error) int {
+	fmt.Fprintln(os.Stderr, "estol:", err)
+	return 125
+}
+
+func main() {
+	if len(os.Args) < 2 {
+		fmt.Fprint(os.Stderr, usageText)
+		os.Exit(2)
+	}
+	cmd, args := os.Args[1], os.Args[2:]
+	var code int
+	switch cmd {
+	case "run":
+		code = cmdRun(args)
+	case "up":
+		code = cmdUp(args)
+	case "down":
+		code = cmdDown(args)
+	case "ls":
+		code = cmdLs(args)
+	case "gc":
+		code = cmdGC(args)
+	case "golden":
+		code = cmdGolden(args)
+	case "doctor":
+		code = cmdDoctor(args)
+	case "check":
+		code = cmdCheck(args)
+	case "version", "-v", "--version":
+		fmt.Println("estol " + versionString())
+	case "help", "-h", "--help":
+		fmt.Print(usageText)
+	default:
+		fmt.Fprintf(os.Stderr, "unknown command %q\n\n%s", cmd, usageText)
+		code = 2
+	}
+	os.Exit(code)
+}
+
+// interrupt turns the first INT/TERM/HUP into a closed stop channel. SIGHUP is left alone when it was ignored at start
+// (nohup). With forceOnSecond a second signal exits at once; `run` instead forwards signals to its command.
+type interrupt struct {
+	sig   chan os.Signal
+	stop  chan struct{}
+	first atomic.Value // os.Signal
+}
+
+func watchSignals(forceOnSecond bool) *interrupt {
+	in := &interrupt{sig: make(chan os.Signal, 4), stop: make(chan struct{})}
+	sigs := []os.Signal{syscall.SIGINT, syscall.SIGTERM}
+	if !signal.Ignored(syscall.SIGHUP) {
+		sigs = append(sigs, syscall.SIGHUP)
+	}
+	signal.Notify(in.sig, sigs...)
+	go func() {
+		s := <-in.sig
+		in.first.Store(s)
+		close(in.stop)
+		if forceOnSecond {
+			<-in.sig
+			os.Exit(130)
+		}
+		in.sig <- s // hand it back: once the command runs, the loop in cmdRun forwards it
+	}()
+	return in
+}
+
+// code is the exit status of an interrupted run: 128 + the signal number.
+func (in *interrupt) code() int {
+	if s, ok := in.first.Load().(syscall.Signal); ok {
+		return 128 + int(s)
+	}
+	return 130
+}
+
+func cmdRun(args []string) int {
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	c := addCommon(fs)
+	ttl := fs.Duration("ttl", 2*time.Hour, "lease lifetime when this process dies without releasing it; a live process keeps its lease longer")
+	wait := fs.Duration("wait", 0, "wait this long for a free lease slot")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if err := checkTTL(*ttl); err != nil {
+		fmt.Fprintln(os.Stderr, "estol:", err)
+		return 2
+	}
+	argv := fs.Args()
+	if len(argv) == 0 {
+		fmt.Fprintln(os.Stderr, "estol run: no command given (estol run -- COMMAND)")
+		return 2
+	}
+	p, repo, err := LoadProfile(c.profile, ".")
+	if err != nil {
+		return fail(err)
+	}
+	in := watchSignals(false) // before the lease exists: an early Ctrl-C must still clean up
+	app, err := c.app(os.Stderr)
+	if err != nil {
+		return fail(err)
+	}
+	app.SetStop(in.stop)
+	child := exec.Command(argv[0], argv[1:]...)
+	child.Stdin, child.Stdout, child.Stderr = os.Stdin, os.Stdout, os.Stderr
+	var res *Result
+	nested := false // ESTOL_LEASE (or the old AGENTBED_LEASE) names a live lease of this profile: an outer `estol run` made it, reuse it
+	ids := leaseIDsFromEnv()
+	nestedID := ""
+	for _, id := range ids { // both names may be set, by outer runs of two versions: the live one of this profile is the outer lease
+		l, err := app.Find(id)
+		if err != nil {
+			return fail(err)
+		}
+		if l != nil && lostReason(l) == "" && l.Profile == p.Name {
+			nested, nestedID = true, id
+			break
+		}
+	}
+	if !nested && len(ids) > 0 {
+		fmt.Fprintf(os.Stderr, "estol: the lease %s named in the environment (ESTOL_LEASE or AGENTBED_LEASE) is not a live %q lease; making a new one\n", ids[0], p.Name)
+	}
+	if nested && len(ids) == 2 { // the two names disagree: the command gets the live lease under both
+		child.Env = withLease(os.Environ(), nestedID)
+	}
+	if !nested {
+		res, err = app.Up(UpOpts{Profile: p, RepoDir: repo, TTL: *ttl, OwnerPID: os.Getpid(), Wait: *wait})
+		if err != nil {
+			if err == errInterrupted {
+				return in.code()
+			}
+			return fail(err)
+		}
+		select {
+		case <-in.stop: // interrupted just as the lease became ready
+			app.Down(res.ID)
+			return in.code()
+		default:
+		}
+		child.Env = withDaemon(os.Environ(), app.D)
+		for k, v := range res.Env {
+			child.Env = append(child.Env, k+"="+v)
+		}
+	}
+	// Without a terminal (an agent, CI) the command gets its own process group: signals reach the whole tree
+	// (`sh -c 'go test | tee'`) and what it leaves running is killed when it exits. At a terminal it stays in ours, so it
+	// can read the terminal and Ctrl-C reaches it directly.
+	group := !isTerminal(os.Stdin)
+	if group {
+		child.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	}
+	rc := 0
+	if err := child.Start(); err != nil {
+		rc = 127
+		fmt.Fprintln(os.Stderr, "estol:", err)
+	} else {
+		done := make(chan error, 1)
+		go func() { done <- child.Wait() }()
+	loop:
+		for {
+			select {
+			case s := <-in.sig:
+				if !shouldForward(s, group) {
+					continue
+				}
+				if group {
+					syscall.Kill(-child.Process.Pid, s.(syscall.Signal))
+				} else {
+					child.Process.Signal(s)
+				}
+			case err := <-done:
+				rc = exitCode(err)
+				break loop
+			}
+		}
+		if group {
+			killGroup(child.Process.Pid)
+		}
+	}
+	if res != nil {
+		if rc != 0 {
+			if l, err := app.Find(res.ID); err == nil {
+				if why := lostReason(l); why != "" {
+					fmt.Fprintf(os.Stderr, "estol: LEASE %s LOST during the run: %s. The failure may not come from your code.\n", res.ID, why)
+				}
+			}
+		}
+		if err := app.Down(res.ID); err != nil && err != errNoLease {
+			fmt.Fprintf(os.Stderr, "estol: release of %s failed (retry: estol down %s; the next up or gc removes it once the TTL has passed): %v\n", res.ID, res.ID, err)
+		}
+	}
+	return rc
+}
+
+// shouldForward says whether `run` passes a signal on to its command. At a terminal (not grouped) the command is in our
+// process group and the tty already delivered SIGINT to it: forwarding it again would make it count Ctrl-C twice.
+func shouldForward(s os.Signal, grouped bool) bool {
+	return grouped || s != syscall.SIGINT
+}
+
+// checkTTL is the usage check of --ttl: more than zero, at most 30 days.
+func checkTTL(d time.Duration) error {
+	if d <= 0 || d > 30*24*time.Hour {
+		return fmt.Errorf("--ttl %s: must be more than 0 and at most 720h (30 days)", d)
+	}
+	return nil
+}
+
+// isTerminal is true when f is a terminal (not a pipe, a file or /dev/null).
+func isTerminal(f *os.File) bool {
+	var pgrp int32
+	_, _, e := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), syscall.TIOCGPGRP, uintptr(unsafe.Pointer(&pgrp)))
+	return e == 0
+}
+
+// killGroup ends whatever the command left running in its process group: TERM, then KILL after 2 s.
+func killGroup(pgid int) {
+	if syscall.Kill(-pgid, syscall.SIGTERM) != nil {
+		return // nothing left
+	}
+	for i := 0; i < 20; i++ {
+		time.Sleep(100 * time.Millisecond)
+		if syscall.Kill(-pgid, 0) != nil {
+			return
+		}
+	}
+	syscall.Kill(-pgid, syscall.SIGKILL)
+}
+
+func exitCode(err error) int {
+	if err == nil {
+		return 0
+	}
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			return 128 + int(ws.Signal())
+		}
+		return ee.ExitCode()
+	}
+	return 125
+}
+
+func shq(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+
+func cmdUp(args []string) int {
+	fs := flag.NewFlagSet("up", flag.ContinueOnError)
+	c := addCommon(fs)
+	ttl := fs.Duration("ttl", 2*time.Hour, "lease lifetime")
+	wait := fs.Duration("wait", 0, "wait this long for a free lease slot")
+	asJSON := fs.Bool("json", false, "print JSON instead of export lines")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if err := checkTTL(*ttl); err != nil {
+		fmt.Fprintln(os.Stderr, "estol:", err)
+		return 2
+	}
+	p, repo, err := LoadProfile(c.profile, ".")
+	if err != nil {
+		return fail(err)
+	}
+	in := watchSignals(true)
+	app, err := c.app(os.Stderr)
+	if err != nil {
+		return fail(err)
+	}
+	app.SetStop(in.stop)
+	res, err := app.Up(UpOpts{Profile: p, RepoDir: repo, TTL: *ttl, Wait: *wait})
+	if err != nil {
+		if err == errInterrupted {
+			return in.code()
+		}
+		return fail(err)
+	}
+	if *asJSON {
+		b, _ := json.MarshalIndent(res, "", "  ")
+		fmt.Println(string(b))
+		return 0
+	}
+	keys := make([]string, 0, len(res.Env))
+	for k := range res.Env {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		fmt.Printf("export %s=%s\n", k, shq(res.Env[k]))
+	}
+	return 0
+}
+
+func cmdDown(args []string) int {
+	fs := flag.NewFlagSet("down", flag.ContinueOnError)
+	c := addCommon(fs)
+	all := fs.Bool("all", false, "remove every lease")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	app, err := c.app(os.Stderr)
+	if err != nil {
+		return fail(err)
+	}
+	ids := fs.Args()
+	if *all {
+		ls, _, err := app.List()
+		if err != nil {
+			return fail(err)
+		}
+		for _, l := range ls {
+			ids = append(ids, l.ID)
+		}
+	}
+	rc := 0
+	for _, id := range ids {
+		if err := app.Down(id); err == errNoLease {
+			fmt.Fprintf(os.Stderr, "estol: no lease %s on %s (--context, --host or the config file say where else to look)\n", id, app.D.Where())
+			rc = 1
+		} else if err != nil {
+			fmt.Fprintln(os.Stderr, "estol:", err)
+			rc = 1
+		} else {
+			fmt.Println("removed", id)
+		}
+	}
+	return rc
+}
+
+func cmdLs(args []string) int {
+	fs := flag.NewFlagSet("ls", flag.ContinueOnError)
+	c := addCommon(fs)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	app, err := c.app(os.Stderr)
+	if err != nil {
+		return fail(err)
+	}
+	ls, builds, err := app.List()
+	if err != nil {
+		return fail(err)
+	}
+	tw := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "LEASE\tPROFILE\tSERVICES (host ports)\tPORTS\tAGE\tEXPIRES IN\tOWNER\tSTATE")
+	now := time.Now()
+	for _, l := range ls {
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\n", l.ID, l.Profile, l.servicePorts(), joinInts(l.Ports),
+			now.Sub(l.Created).Round(time.Second), l.Expires.Sub(now).Round(time.Second), l.OwnerPID, l.state())
+	}
+	tw.Flush()
+	fmt.Printf("%d leases (max %d), %d golden builds in progress\n", len(ls), app.MaxLeases, len(builds))
+	return 0
+}
+
+func cmdGC(args []string) int {
+	fs := flag.NewFlagSet("gc", flag.ContinueOnError)
+	c := addCommon(fs)
+	keep := fs.Int("keep-golden", 5, "golden images to keep per profile")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	app, err := c.app(os.Stderr)
+	if err != nil {
+		return fail(err)
+	}
+	gone, err := app.Reap(time.Now())
+	if err != nil {
+		return fail(err)
+	}
+	n, _ := app.PruneGolden(*keep)
+	fmt.Printf("removed %d leases/builds, pruned %d golden images\n", len(gone), n)
+	return 0
+}
+
+func cmdGolden(args []string) int {
+	fs := flag.NewFlagSet("golden", flag.ContinueOnError)
+	c := addCommon(fs)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	p, repo, err := LoadProfile(c.profile, ".")
+	if err != nil {
+		return fail(err)
+	}
+	in := watchSignals(true)
+	app, err := c.app(os.Stderr)
+	if err != nil {
+		return fail(err)
+	}
+	app.SetStop(in.stop)
+	tags, err := app.EnsureGolden(p, repo)
+	if err != nil {
+		if err == errInterrupted {
+			return in.code()
+		}
+		return fail(err)
+	}
+	if len(tags) == 0 {
+		fmt.Fprintln(os.Stderr, "estol: this profile has no postgres or mysql service, so there is no golden image")
+		return 0
+	}
+	names := make([]string, 0, len(tags))
+	for n := range tags {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names { // one image: just its tag, as before; several: "service tag" lines
+		if len(names) == 1 {
+			fmt.Println(tags[n])
+		} else {
+			fmt.Println(n, tags[n])
+		}
+	}
+	return 0
+}
+
+func cmdDoctor(args []string) int {
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	c := addCommon(fs)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	app, err := c.app(os.Stderr)
+	if err != nil {
+		return fail(err)
+	}
+	out, err := app.D.Run(30*time.Second, "info", "--format", "{{.ServerVersion}}|{{.NCPU}}|{{.MemTotal}}|{{.OperatingSystem}}")
+	if err != nil {
+		return fail(err)
+	}
+	f := strings.Split(out, "|")
+	mem := float64(atoi(f[2])) / (1 << 30)
+	fmt.Printf("docker %s on %s: %s CPUs, %.1f GiB memory (%s)\n", f[0], f[3], f[1], mem, app.D.Where())
+	ls, _, _ := app.List()
+	fmt.Printf("leases: %d of max %d\n", len(ls), app.MaxLeases)
+	fmt.Printf("limit by VM memory: %d leases (budget %d MiB each plus %d MiB for the VM; measured on one repo: about 70 to 90 MiB idle, about 250 on average with ten at once and up to about 470 under its heaviest test group)\n",
+		defaultMax(int(mem*1024)), leaseBudgetMiB, vmReserveMiB)
+	if Env("MAX") != "" && app.MaxLeases > defaultMax(int(mem*1024)) {
+		fmt.Printf("  <- ESTOL_MAX=%d is above that: a busy suite on every lease could run the VM out of memory\n", app.MaxLeases)
+	}
+	if p, repo, err := LoadProfile(c.profile, "."); err == nil {
+		fmt.Printf("profile %q at %s\n", p.Name, repo)
+		for _, sv := range p.Svcs {
+			fmt.Printf("  %-8s %-8s image %-24s %v\n", sv.Name, sv.Kind, sv.Image, map[bool]string{true: "present", false: "MISSING (" + app.D.PullHint(sv.Image) + ")"}[app.D.ImageExists(sv.Image)])
+		}
+		fmt.Printf("  one lease of this profile is budgeted %d MiB: %d leases fit this VM (ESTOL_MAX overrides)\n", leaseWeightMiB(p), defaultMaxFor(int(mem*1024), leaseWeightMiB(p)))
+	} else {
+		fmt.Println("profile:", err)
+	}
+	return 0
+}
+
+// cmdCheck reads the profile without docker and prints what a lease of it would be: the services, the placeholders and
+// the env a command would get (with sample ports). A profile written by hand or by an agent is checked here first.
+func cmdCheck(args []string) int {
+	fs := flag.NewFlagSet("check", flag.ContinueOnError)
+	profile := fs.String("profile", "", "profile file")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	p, repo, err := LoadProfile(*profile, ".")
+	if err != nil {
+		return fail(err)
+	}
+	fmt.Printf("profile %q at %s, %d service(s), %d reserved port(s)\n", p.Name, repo, len(p.Svcs), p.Ports)
+	hp := map[string]map[int]int{}
+	n := 40000
+	for i, s := range p.Svcs { // sample numbers for the ports estol would pick
+		s, _ = s.resolve(func() (int, error) { n += 100; return n, nil })
+		p.Svcs[i] = s
+	}
+	n = 40000
+	for _, s := range p.Svcs {
+		m := map[int]int{}
+		var ports []string
+		for _, cp := range s.cports() {
+			n++
+			m[cp.Port] = n
+			ports = append(ports, strconv.Itoa(cp.Port))
+		}
+		hp[s.Name] = m
+		snap := ""
+		if s.snapshot() {
+			snap = ", golden image"
+		}
+		fmt.Printf("  %-12s %-8s %-28s memory %-5s container port %s%s\n", s.Name, s.Kind, s.Image, s.Memory, strings.Join(ports, ","), snap)
+	}
+	fmt.Printf("placeholders: %s\n", strings.Join(p.Placeholders(), " "))
+	ports := make([]int, p.Ports)
+	for i := range ports {
+		ports[i] = 50000 + i
+	}
+	env, err := p.Expand(leaseValues(p, "0123abcd", hp, ports))
+	if err != nil {
+		return fail(err)
+	}
+	keys := make([]string, 0, len(env))
+	for k := range env {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	fmt.Println("env of a lease (sample ports):")
+	for _, k := range keys {
+		fmt.Printf("  %s=%s\n", k, env[k])
+	}
+	fmt.Printf("a lease is budgeted %d MiB\n", leaseWeightMiB(p))
+	return 0
+}

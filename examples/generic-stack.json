@@ -1,0 +1,15 @@
+{
+  "name": "shop",
+  "ports": 1,
+  "services": {
+    "db":    {"kind": "mysql", "database": "shop", "databases": ["shop_e2e"]},
+    "cache": {"kind": "redis"},
+    "mc":    {"kind": "generic", "image": "memcached:alpine", "ports": {"main": 11211}, "command": ["-m", "16"]}
+  },
+  "env": {
+    "DATABASE_DSN": "{db_dsn}",
+    "REDIS_ADDR": "{cache_addr}",
+    "MEMCACHED_ADDR": "{mc_addr}",
+    "HTTP_PORT": "{port0}"
+  }
+}

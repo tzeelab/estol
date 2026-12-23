@@ -1,0 +1,20 @@
+# The docker-backed tests on a stock Linux runner. Best effort: they were developed on macOS with colima.
+name: docker
+on:
+  workflow_dispatch:
+  schedule: [{cron: '17 3 * * *'}]
+permissions: {contents: read}
+jobs:
+  docker-tests:
+    runs-on: ubuntu-latest
+    continue-on-error: true   # drop this once the job has been green three times
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: {go-version: stable}
+      - run: for i in postgres:16-alpine redis:7-alpine postgres:16 mysql:8.4 memcached:alpine; do docker pull $i; done
+      - run: go test -tags docker -count=1 -v -timeout 15m ./... | tee out.txt
+      - name: too many skips
+        run: |
+          # four heavy tests (kafka, rabbitmq, mongo, elasticsearch) are skipped on purpose because their images are not pulled
+          n=$(grep -c -- '--- SKIP' out.txt || true); echo "skipped: $n"; [ "$n" -le 4 ]

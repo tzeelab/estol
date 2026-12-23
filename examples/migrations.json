@@ -1,0 +1,15 @@
+{
+  "name": "migrations",
+  "ports": 1,
+  "services": {
+    "db":    {"kind": "postgres", "database": "app"},
+    "cache": {"kind": "redis"}
+  },
+  "migrate": [["sh", "-c", "migrate -path migrations -database \"$DATABASE_URL\" up"]],
+  "key_paths": ["migrations"],
+  "env": {
+    "DATABASE_URL": "{db_dsn}",
+    "REDIS_ADDR": "{cache_addr}",
+    "HTTP_PORT": "{port0}"
+  }
+}

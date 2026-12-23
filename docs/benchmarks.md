@@ -1,0 +1,220 @@
+# Benchmarks
+
+Machine: Apple M4 Pro, 24 GB, macOS. Every container ran in one dedicated colima VM (4 CPU, 6 GiB, docker 29.5.2 on Ubuntu 24.04.4); test binaries ran on the host. Runs were made on 2026-12-21 and 2026-12-22, when the tool was still called agentbed. Raw outputs of that time carry the old name, which also stays in stored names (docker labels, image and container names).
+
+Every number below was produced by a script. The table says which one, and whether you can run it from this repository. Some numbers come from a private harness that is not shipped: they are marked "not reproducible from this repository". Most scripts that are shipped were run against a private Go service with 59 migrations, which is not shipped either, so those figures cannot be reproduced here even though the script can be run on a project of your own.
+
+| Section | Script | Reproducible from this repository |
+|---|---|---|
+| The arms compared: results 1 and 2, patched tests | private harness `compare.sh`, not shipped | no |
+| Where the memory of a lease goes, `pg_args` variants | private sampler `lease_mem_breakdown.sh` and its summary script, not shipped | no |
+| Lease ready time, memory per lease | `bench/lease_bench.sh` | script yes, the service profile no |
+| Memory of one lease under heavy test groups | `bench/lease_mem.sh` | script yes, the private tests no |
+| Ten runs at once | `bench/scale.sh` | script yes, the private tests no |
+| The docker VM stopped and started | `bench/restart.sh` | script yes, the private service profile no |
+| Cost of a fresh container, no estol | `bench/fresh_baseline.sh` | yes (stock images only) |
+| Cost per kind of service, Kafka | `bench/services_bench.sh` (Kafka needs `EXT=1`) | yes (needs the images and `examples/kafka.json`) |
+
+`scale.sh` and `lease_bench.sh` were edited after the runs below: the wording of their summary lines changed, not what they measure. Intervals are timed with `perl` `Time::HiRes`, because the start-up of python (0.115 s on the test machine) would sit inside every interval.
+
+## Comparison with the usual ways
+
+Source: private harness `compare.sh`, run on 2026-12-21. Not reproducible from this repository. Format: median [min..max] (n).
+
+One private Go service with 59 migrations served as the test subject: Postgres and Redis, an integration suite run by group. Five short groups (a few seconds each) and four heavy groups ("group A" to "group D", about 3 minutes in total when run one after another) were used. Every arm runs the same compiled test binary on the same groups, in the same VM.
+
+### The arms
+
+| arm | what it is | who wrote it |
+|---|---|---|
+| **estol** | `estol run`: Postgres and Redis from a pre-migrated golden image, gone when the command ends | this repository |
+| **compose** | the service's own shared test setup: stock Postgres on tmpfs and Redis from a compose file, kept up, `migrate up` before each run, the suite's fixed http and grpc ports. Only the two database host ports were moved, because the usual ones were taken on the test machine | the service's repository |
+| **composeq** | the same, with a lock so that concurrent agents queue: what a team does about two agents meeting on the shared database | the benchmark author |
+| **tmpl** | the best do-it-yourself setup with one shared Postgres: tuned like estol's (fsync off, 200 connections), a migrated template database, `migrate up` on the template and `CREATE DATABASE ... TEMPLATE` per run, a Redis container per run, own http and grpc ports | the benchmark author |
+| **perrun** | a testcontainers-style harness written by hand: a fresh tuned Postgres and a Redis container per run, `migrate up` of the whole schema, own ports, removed afterwards. The testcontainers library itself was not installed or run | the benchmark author |
+
+Not equal between arms: estol's containers have memory limits (768m for Postgres, 128m for Redis), the others have none, and compose is stock Postgres. `migrate` is a prebuilt binary in every arm (the first table also shows `composego`, which runs the service's `go run` migrate command as its task runner does).
+
+### Method
+
+- Repetitions are interleaved across arms, with the first arm rotating. Repetition 0 is a warm-up and is not reported.
+- n=5 for the five short groups, n=3 for the four heavy groups, n=2 for the patched-tests run. One-time costs: n=3.
+- A round in which any run's PASS/FAIL set or exit code differs from the estol serial run is not given a wall time.
+- "VM memory" is the increase of the VM's `used` memory over the start of the round, sampled every 0.3 s from outside. The test binaries run on the host and are not in it.
+- "Stays up" is `docker stats` at the end of the run, after the tests (it includes data in tmpfs).
+- The same few tests of the service fail in every arm, plain compose included (one test in the short groups, two in the heavy groups). They are the reference result, so they are not caused by estol. Their causes were not looked into.
+- The memory columns were measured with Postgres at `shared_buffers=128MB`, the Postgres default at that time. The estol default is now 32MB (see the variants section).
+
+### Result 1: five short groups (n=5)
+
+| | one-time | provisioning per run | the 5 groups one after another | all 5 at once | VM memory, increase during the round | stays up between runs |
+|---|---|---|---|---|---|---|
+| compose (shared) | 6.05 s [5.98..7.11] | **0.03 s** [0.03..0.04] (`go run` as the task runner does: 0.26 s) | **16.19 s** [15.81..16.70] | collapses: 24 of 25 runs differ from the serial result | +33 MiB (runs collapse) | 560 MiB |
+| composeq | same | same | same | 17.70 s [17.16..18.76] | +42 MiB | 560 MiB |
+| tmpl | 0.97 s [0.92..1.02] | 0.21 s [0.20..0.21] | 17.56 s [17.43..17.76] | 9.13 s [8.13..10.15] | +124 MiB | 220 MiB |
+| perrun | none | 1.00 s [0.96..1.16] | 21.48 s [21.18..22.45] | **7.58 s** [7.58..7.60] | +557 MiB | 0 |
+| **estol** | golden build 2.55 s [2.49..2.89], again whenever a migration changes | 0.49 s [0.46..0.56] | 18.96 s [18.74..20.17] | **7.59 s** [7.07..8.08] | +554 MiB | 0 |
+
+### Result 2: four heavy groups, A to D (n=3)
+
+| | one-time | provisioning per run | the 4 groups one after another | all 4 at once | VM memory, increase during the round | stays up |
+|---|---|---|---|---|---|---|
+| compose (shared) | 5.98 s [5.98..7.45] | 0.03 s [0.03..0.03] | **184.25 s** [184.17..188.69] | not run again (shown to collapse in result 1) | | 570 MiB |
+| composeq | same | same | same | 196.37 s [194.31..196.86] | +178 MiB | 570 MiB |
+| tmpl | 0.92 s [0.91..0.95] | 0.20 s [0.18..0.21] | 186.28 s [185.48..187.38] | **collapses: 8 of 12 runs differ** (wall of those rounds 77.74 s [75.69..96.45]: not a timing) | +369 MiB | 418 MiB |
+| perrun | none | 0.95 s [0.92..1.04] | 191.47 s [191.12..192.02] | **78.69 s** [78.18..79.74] | +1061 MiB | 0 |
+| **estol** | golden 2.64 s [2.56..2.92] | 0.46 s [0.45..0.56] | 187.60 s [186.37..189.78] | **78.70 s** [78.25..79.22] | +1123 MiB | 0 |
+
+Why tmpl collapses: some tests create databases of their own, with fixed names, on the same Postgres. Two agents on one instance meet in them even when each has its own database from the template. Evidence: the tests that failed in tmpl and not in the reference (read for one repetition: five tests) all go through the test fixture that creates those databases. The error of the one read to the end shows that a shared database with a fixed name held rows of another agent. The errors of the other four were not read. A shared instance cannot give this suite isolation without changing the tests.
+
+### Can that limit be removed? Yes, in two places of the tests (n=2)
+
+Only two places in the suite name a database of their own with a fixed name. A third place that creates databases already uses a random name. Deriving both names from the suite's own database name is a patch of 7 lines added and 5 removed. The patch was applied to a copy of the checkout (not shipped), and the four heavy groups were run again with estol and tmpl. The tmpl arm also drops the databases a run leaves, as a do-it-yourself setup has to. n=2 plus a warm-up.
+
+| four heavy groups, patched tests | provisioning per run | the 4 groups one after another | all 4 at once | VM memory, increase | stays up |
+|---|---|---|---|---|---|
+| tmpl | 0.20 s [0.19..0.21] | 187.58 s [187.58..189.03] | 79.68 s [79.68..79.69], **0 of 8 runs differ** (8 of 12 before the patch) | +452 MiB | 285 MiB |
+| estol | 0.43 s [0.42..0.47] | 195.13 s [195.13..196.43] | 77.11 s [77.11..77.66], 0 of 8 differ | +1128 MiB | 0 |
+
+With the patch the estol serial run gives the same PASS/FAIL set and the same two failures as before, so the patch does not change what the tests do on an isolated database. A shared Postgres with a database per run then keeps pace with estol (79.7 s against 77.1 s with four agents) and takes about 40% of the VM memory during a round (+452 against +1128 MiB), with 285 MiB resident between runs. This is untested beyond these four groups: other groups may share other state, which a run of the whole suite would show. It also needs someone to write and maintain that harness (template, cleanup of databases left by a crash, ports), which estol already has.
+
+### What the comparison says
+
+- **One agent at a time**: estol is not the fastest. The shared compose is 0.46 s cheaper in provisioning (0.49 against 0.03 s). It finishes the same work 2.8 s sooner over five short groups (+0.55 s per run, +17%) and 3.4 s sooner over four heavy ones (+0.84 s per run, +1.8%). What estol gives here is isolation and not having to start and keep a database up.
+- **Several agents at once**: on this service the shared compose cannot be used (24 of 25 runs wrong), so the real alternative is to queue. estol finishes 2.3 times sooner (7.59 s against 17.70 s) on the short groups and 2.5 times sooner on the heavy ones (78.70 s against 196.37 s), with five and four agents on 4 CPUs.
+- **Against a hand-written per-run container harness (perrun)**: the same concurrent time (7.59 and 7.58 s, 78.70 and 78.69 s) and about the same memory (+554 and +557 MiB, +1123 and +1061 MiB). The golden image saves about 0.5 s of provisioning per run (0.49 against 1.00 s, 0.46 against 0.95 s) and 2.5 s and 3.9 s over the serial sums (18.96 against 21.48 s, 187.60 against 191.47 s). What estol adds over such a harness is that it is already written (ports, readiness, migrate once, cleanup after a crash, labels, limits), not speed.
+- **Memory**: four heavy agents took +1.1 GiB of the VM, 2.5 times what a shared Postgres with a database per run took (+1128 against +452 MiB on the patched tests; +369 MiB in the unpatched run, in which 8 of 12 runs were wrong). The shared setups keep 220 to 570 MiB resident between runs (compose's tmpfs data is not cleaned between runs).
+- **The cheapest isolation measured is tmpl**: +124 MiB and 9.13 s with five short agents against 7.59 s, and +452 against +1128 MiB with four heavy ones. It needs no image. On this service it needs the two-place change of the tests above. Without it, 8 of 12 runs were wrong.
+
+## Where the memory of a lease goes
+
+Source: private sampler `lease_mem_breakdown.sh` and its summary script (neither shipped). Not reproducible from this repository. Run on 2026-12-22, one lease at a time, the four heavy groups A to D, on the dedicated VM. The sampler reads the cgroup of the lease's Postgres container every 0.3 s (`memory.stat`, `df` of the tmpfs, `pg_stat_activity`, size of `pg_wal` and `base/`). The Redis container (3 MiB idle) is not in these numbers. All rows of this section were measured with `shared_buffers=128MB`, the Postgres default at that time, unless the variant says otherwise.
+
+Peak of the container in MiB, median of 2 runs, `base` variant of the last run (24 runs in all, none shared with another lease). Earlier runs gave a sum of 1245 (n=3), 1242 and 1233:
+
+| group | peak | tmpfs = `base/` + `pg_wal` | other shared memory (shared_buffers) | backend anon | kernel | clients |
+|---|---|---|---|---|---|---|
+| A | 305 | 125 = 44 + 80 | 45 | 62 | 73 | 14 |
+| B | 473 | 230 = 150 + 80 | 129 | 76 | 37 | 20 |
+| C | 247 | 102 = 38 + 64 | 28 | 49 | 67 | 16 |
+| D | 202 | 92 = 43 + 48 | 40 | 38 | 32 | 7 |
+| sum of the four | 1227 | 549 (45%) = 275 data (22%) + 272 WAL (22%) | 242 (20%) | 225 (18%) | 209 (17%) | |
+
+- A lease holds about 91 MiB before the first test runs: the golden image copied onto tmpfs (33 MiB of data and 32 MiB of WAL in the first sample of a run) plus the processes. The first sample of a run can catch the copy half-way (48 to 93 MiB over all runs). `lease_bench` also measured 91 MiB per Postgres. So up to 30% of the four-lease sum is there before any work.
+- `base/` (22%) is the data the tests write (23 to 140 MiB of databases per group). It varies little between variants (38 to 155 MiB per group). Nothing here tried to shrink it. The WAL (22%) starts as two full 16 MiB segments from the golden image and the run grows it to 48 to 80 MiB.
+- `file` is within 8 KiB of `shmem` in every one of 17,359 samples, so there is no page cache outside the tmpfs and the shared buffers.
+- Of the kernel part, 145 MiB (69%) is unreclaimable slab and 50 MiB (24%) reclaimable slab. The kernel cannot give the unreclaimable part back under pressure. Why a Postgres container holds 20 to 54 MiB of it was not examined.
+- The sum 1227 MiB is four solo peaks of the Postgres container. The +1128 MiB measured with four agents at once (patched-tests table above) is the VM as a whole, with the Redis containers, taken with a different sampler. The two figures are not derived from each other. The four peaks probably do not fall together, which would put 1128 / 4 = 282 MiB per lease under the 307 here, but that was not checked.
+
+### Changing the Postgres arguments
+
+What changing `pg_args` of the profile gives (they apply when the lease starts). Sum of the four peaks, n=2 per variant. In every variant of every run, run 1 of each group has the same PASS/FAIL set and exit code as `base`. The three runs were made in this order: run 1 at 00:29Z, run 2 at 01:30Z, run 3 at 02:29Z.
+
+| variant | sum of peaks | against the base of its run | wall, sum of the four medians |
+|---|---|---|---|
+| `shared_buffers=32MB` (run 3) | 1148 | -79 (-6.4%), -75 of it in group B | 197 s (base 199 s) |
+| that plus `min_wal_size=32MB max_wal_size=64MB wal_recycle=off` (run 3) | 1101 | **-126 (-10.3%)** | 193 s |
+| the same two variants (run 1) | 1147 and 1125 | -95 and -117 | 194 s and 192 s (base 193 s) |
+| WAL 32/64 MB and `wal_recycle=off` alone (run 1, n=2) | 1193 | -49 (-3.9%) | 201 s (group B 77 s against 72 s for the base of that run) |
+| WAL 32/64 MB, `wal_recycle=off`, `wal_init_zero=off` (run 2) | 1179 | -54 (-4.4%) | 200 s |
+| the line above plus `wal_level=minimal max_wal_senders=0` (run 2) | 1311 | **+78 (+6.3%)**: tmpfs grows (group B 296 against 230 MiB) while the kernel part falls from 209 to 86 MiB; not explained | 196 s |
+| that plus `shared_buffers=32MB` (run 2) | 1198 | -35 (-2.8%) | 197 s |
+
+- The sparse-WAL setting (`wal_init_zero=off`) gave no more than the plain smaller WAL (-54 MiB against -49 MiB, in different runs): `pg_wal` stays at 43 to 62 MiB. The two full segments that come in the golden image (32 MiB at the first sample) may set that floor. That was not tested.
+- The wall-time column is only comparable inside one run. In run 2 the `base` wall times were shared with leases of another process (see below), so against a clean base (193 to 199 s in the other runs) those variants are between -2% and +4%. Group B's wall time with the WAL-only variant (77 s against 72 s) came back as 75 s in the next run and 72 s with both settings: not explained, not shown to be a cost of the setting, not shown to be free either.
+- **Done:** the default Postgres arguments of estol now include `shared_buffers=32MB` (`services.go`; a profile with its own `pg_args` replaces the defaults and is unchanged; the arguments are part of the golden key, so a change of the defaults rebuilds each Postgres golden image once; the server reads them only when a lease starts). The smaller WAL is not in the default: it gave less on its own (-3.9%) and the wall-time effect of the WAL-only variant was not settled. The comparison tables and the peaks above were measured before this change.
+- Settings that need nothing on the client side take at most about 10% off a lease (`shared_buffers=32MB` plus the smaller WAL), with the same PASS/FAIL set in every group and a wall time between -2% and +4% of the base (two runs of each; the smaller WAL alone was at +4% once). `wal_level=minimal` is worse.
+- The gap to a shared Postgres (+1128 against +452 MiB for four agents) is consistent with the per-instance costs above (91 MiB before any work, a WAL of 48 to 80 MiB, buffers, kernel slab). The shared arm was not broken down, so that is a reading and not a measurement.
+- Levers not tried are on the golden side: dropping the pre-allocated WAL segments from the golden image, or `initdb --wal-segsize=1`. Neither is possible from a profile today: the golden build's `docker run` of Postgres has a fixed set of `-e` variables (`buildArgs` in `golden.go`), the profile's `env` goes only to the test process and `pg_args` only to the lease start. It would need a change in estol. Whether the MySQL lease (about 240 MiB idle, see below) has the same shape was not measured.
+
+**Another process used the VM during these runs.** While the measurements ran, another process was using the same VM. An early sampler read "the first Postgres container in the VM" and in one run (discarded) read the other session's container. The script now follows only the lease it started (the lease carries the pid of its `estol run` in a label), waits up to 20 minutes for the VM to be free before each run, and records the most Postgres leases it saw at once. In run 3 that was one, in all 24 runs. In run 2, 6 of 32 runs had another lease for some time: their memory is unaffected (own container), their wall times are not usable. Run 1 used the old sampler: its database sizes do not vary between runs and no container was left at the end, which fits a clean VM, but that was not recorded.
+
+## One lease: ready time, memory, fresh-container baseline
+
+### Lease ready time and memory per lease
+
+Source: `bench/lease_bench.sh`, run on 2026-12-21 against the profile of the private Go service with 59 migrations (Postgres and Redis), golden image already built. The output does not print the VM size. It prints a limit of 12 leases, which estol sets for a VM of about 6 GiB, and it was run four minutes after other files that name the dedicated 4 CPU, 5.8 GiB VM. Script yes, profile no.
+
+| | n | median | min..max |
+|---|---|---|---|
+| lease ready, serial (`up`, then `down`) | 5 | 0.45 s | 0.43..0.65 s |
+| lease ready, 8 at once, per lease | 8 | 1.58 s | 0.64..2.84 s |
+| 8 at once, until all 8 are ready | 1 | 2.97 s | |
+
+Memory of those 8 leases (`docker stats`): the 8 Postgres containers 727 MiB in total (91 MiB each), the 8 Redis containers 26 MiB in total. After cleanup: 0 leases.
+
+In the comparison above, the same operation took 0.49 s [0.46..0.56] (n=5), because it includes the golden check and both services.
+
+### Memory of one lease under a heavy test group
+
+Source: `bench/lease_mem.sh`, run on 2026-12-21, one lease alone, 3 runs per group, samples about once per second, on the private service's tests. Script yes, tests no.
+
+| group | peak of the lease (3 runs) | of it Postgres | of it Redis | median over the samples |
+|---|---|---|---|---|
+| B | 471, 470, 472 MiB | 468, 467, 469 MiB | 3 MiB | 426, 418, 427 MiB |
+| A | 295, 303, 301 MiB | 292, 300, 298 MiB | 3 MiB | 169, 165, 163 MiB |
+
+All six runs exited 0. The breakdown section above gives 473 and 305 MiB for the same two groups with a faster sampler.
+
+### Cold cost of a fresh container, and what a lease costs per service
+
+Source: `bench/fresh_baseline.sh` (fresh container) and `bench/services_bench.sh` (lease). Both reproducible from this repository. Both ran on 2026-12-21, on the dedicated VM, serial, n=5, stock images (`postgres:16-alpine`, `mysql:8.4`, `redis:7-alpine`).
+
+A fresh container is `docker run` of the stock image until the server answers, with no migrations: what a test run pays when it starts a container itself. A lease in this table is a small schema from `testdata/`, already loaded in the golden image. The golden build is a one-time cost, repeated whenever the migrations change.
+
+| service | fresh container to ready, median [min..max] | estol lease ready, median [min..max] | golden build, once | idle memory of the lease |
+|---|---|---|---|---|
+| Postgres | 0.73 s [0.73..0.77] | 0.41 s [0.30..0.44] | 2.7 s | 69.54 MiB |
+| MySQL 8.4 | 4.21 s [4.19..4.27] | 0.56 s [0.56..0.60] | 8.3 s | 239.5 MiB |
+| Redis | 0.13 s [0.12..0.14] | 0.25 s [0.23..0.26] | none | 3.301 MiB |
+
+For Redis a lease is slower than a fresh container (0.25 against 0.13 s). There is nothing to migrate, so the lease adds work and saves none.
+
+### Kafka
+
+Source: `bench/services_bench.sh` with `EXT=1`, on 2026-12-21, on the same VM, `examples/kafka.json` (`apache/kafka:3.9.0`, one broker). A generic service starts empty and from nothing, so a lease is a start of the container, not a copy of a prepared state.
+
+| | n | median | min..max |
+|---|---|---|---|
+| lease ready, serial | 3 | 3.26 s | 2.13..3.27 s |
+| idle memory | | 270.6 MiB | |
+
+The other generic services of that run (RabbitMQ, MongoDB, Elasticsearch) are in [services.md](services.md).
+
+## Ten runs at once
+
+Source: `bench/scale.sh`, run on 2026-12-21 (an earlier version of the script, see above) on the dedicated VM (docker 29.5.2, Ubuntu 24.04.4, 4 CPUs, 5.8 GiB), against the private Go service with 59 migrations. Script yes, tests no.
+
+Ten runs at once, each in its own lease: 4 runs of group A, 3 of group B and 3 of a short group, 3 rounds. Each group was first run alone on one lease as a baseline (A 59.3 s, B 70.5 s, the short group 3.8 s, all exit 0).
+
+| round | wall | runs with a PASS/FAIL set or exit code different from the baseline | VM used, peak (idle before) | VM available, minimum | containers, peak in total | leases up at once | host free memory, minimum |
+|---|---|---|---|---|---|---|---|
+| 1 | 97.6 s | 0 of 10 | 3143 MiB (422) | 2767 MiB | 2555 MiB | 10 | 56% |
+| 2 | 99.7 s | 0 of 10 | 3102 MiB (432) | 2808 MiB | 2518 MiB | 10 | 42% |
+| 3 | 99.7 s | 0 of 10 | 3112 MiB (442) | 2798 MiB | 2524 MiB | 10 | 46% |
+
+The sum of the three kinds of baseline run one after another would be about 460 s (4 x 59.3 + 3 x 70.5 + 3 x 3.8). That figure is computed from the baselines, it was not measured. After every round: 0 leases left. The containers' total of 2518 to 2555 MiB is about 250 MiB per lease on average (total divided by 10), not a per-lease peak.
+
+## The docker VM stopped and started under four leases
+
+Source: `bench/restart.sh`, run once (n=1) on 2026-12-21 against a dedicated colima VM of 4 CPUs and 5.8 GiB, with the private service's profile. Script yes, profile no. What happened:
+
+- Four leases were up (three from `up`, one from a `run` that executed `sleep 160; exit 5`). The VM stopped in 2.1 s and started again in 22.6 s.
+- While the VM was down, `estol run -- true` and `estol ls` failed with exit 125 and the message "cannot reach docker", at once (0.1 s; an upper bound, that run was timed with a clock that adds 0.115 s).
+- After the restart the four leases showed as `exited` (8 containers, all exited). A new lease worked at once (ready in 0.47 s, 0.8 s for the whole command).
+- `gc`, after waiting out its two-minute guard, removed the 4 dead leases and pruned 0 golden images.
+- The `run` that was in progress kept its command's exit code (5) and printed `LEASE ... LOST during the run`. The code prints that line only when the command's exit code is not 0.
+- End state: 0 leases, 0 estol containers, 0 containers of any kind, 0 volumes in the daemon.
+
+## Limits of these measurements
+
+- One machine (Apple M4 Pro, 24 GB), one dedicated VM size (4 CPU, 6 GiB), docker 29.5.2. Linux, Docker Desktop, OrbStack and Intel Macs were not measured.
+- One test subject for the comparison: a private Go service with 59 migrations and Postgres plus Redis. Other databases and services were measured only as single-lease timings. For a suite that runs for many minutes, the provisioning figures matter little. They matter for many short runs.
+- The groups are the ones named; the other groups of the suite were not run in all arms.
+- tmpl and perrun are the benchmark author's implementations of the usual approaches, not a library. A different harness could be cheaper or dearer. The testcontainers library was not run.
+- estol's containers have memory limits and the others do not, and compose is stock Postgres. No control that equalises these was run.
+- The memory figure of the comparison is the VM's `used` memory increase during a round, sampled every 0.3 s from outside. Test binaries run on the host and are not in it.
+- The Postgres lease took 0.30 to 0.44 s (median 0.41 s) to be ready in the services bench, 0.43 to 0.65 s (median 0.45 s) in the lease bench with 59 migrations, and 0.46 to 0.56 s in the comparison. The comparison number is the whole `up` with Redis and the golden check. Two clusters were seen in the first; the cause was not examined.
+- The comparison has no drift check at the end (the first arm was not repeated), and n is 5 at most (3 in the heavy run, 2 in the patched run). Do not read differences smaller than the printed ranges.
+- Memory peaks were measured with `shared_buffers=128MB`. The current default is 32MB, which in the variants run took 6.4% off the sum of peaks. Nothing was re-measured with the new default except as the `shared_buffers=32MB` rows.
+- The restart test is a single run (n=1). The ten-run test has 3 rounds.

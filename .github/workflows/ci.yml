@@ -1,0 +1,33 @@
+name: ci
+on: [push, pull_request]
+permissions: {contents: read}
+jobs:
+  test:
+    strategy:
+      fail-fast: false   # one failing combination must not hide the others
+      matrix: {os: [ubuntu-latest, macos-latest], go: ['1.23', '1.24', 'stable']}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: {go-version: '${{ matrix.go }}'}
+      - run: test -z "$(gofmt -l .)"
+      - run: go build -o "$RUNNER_TEMP/estol" . && "$RUNNER_TEMP/estol" version
+      - run: go vet ./... && go vet -tags docker ./...
+      # -race only on Linux: it adds little on macOS and doubles the time of a runner that costs ten times as much
+      - run: go test -count=1 ${{ runner.os == 'Linux' && '-race' || '' }} ./...
+  site:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/check_site.py
+  cross:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: {go-version: stable}
+      - run: |
+          for t in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            CGO_ENABLED=0 GOOS=${t%/*} GOARCH=${t#*/} go build -trimpath -o /dev/null . || exit 1
+          done

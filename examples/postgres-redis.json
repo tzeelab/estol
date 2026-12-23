@@ -1,0 +1,13 @@
+{
+  "name": "postgres-redis",
+  "pg_database": "test-db",
+  "pg_user": "admin",
+  "pg_password": "admin",
+  "ports": 2,
+  "env": {
+    "DB_HOST": "{pg_host}", "DB_PORT": "{pg_port}", "DB_NAME": "{pg_database}",
+    "DB_USER": "{pg_user}", "DB_PASSWORD": "{pg_password}", "DB_SSLMODE": "disable",
+    "REDIS_ADDR": "{redis_addr}",
+    "HTTP_PORT": "{port0}", "GRPC_PORT": "{port1}"
+  }
+}

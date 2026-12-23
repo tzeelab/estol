@@ -1,0 +1,14 @@
+{
+  "name": "quickstart",
+  "ports": 1,
+  "services": {
+    "db":    {"kind": "postgres", "database": "app", "init_sql_files": ["schema.sql"]},
+    "cache": {"kind": "redis"}
+  },
+  "key_paths": ["schema.sql"],
+  "env": {
+    "DATABASE_URL": "{db_dsn}",
+    "REDIS_ADDR": "{cache_addr}",
+    "HTTP_PORT": "{port0}"
+  }
+}

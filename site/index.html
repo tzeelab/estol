@@ -1,0 +1,737 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>estol: one bottle per agent</title>
+<meta name="description" content="estol gives each AI coding agent or test run its own throw-away Postgres, MySQL, Redis or any image on free local ports, ready in about half a second from a pre-migrated golden image.">
+<meta name="theme-color" content="#F1ECE1" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0A1622" media="(prefers-color-scheme: dark)">
+<meta property="og:type" content="website">
+<meta property="og:title" content="estol: one bottle per agent">
+<meta property="og:description" content="Isolated Postgres, MySQL and Redis per AI agent for parallel e2e tests. Five agents at once in 7.59 s instead of 17.70 s queued.">
+<meta property="og:image" content="https://tzeelab.github.io/estol/og.png">
+<meta property="og:url" content="https://tzeelab.github.io/estol/">
+<meta property="og:image:alt" content="estol: one bottle per agent. Five agents at once in 7.59 s instead of 17.70 s queued behind a lock.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image:alt" content="estol: one bottle per agent. Five agents at once in 7.59 s instead of 17.70 s queued behind a lock.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="preload" href="fonts/BricolageGrotesque-var.woff2" as="font" type="font/woff2" crossorigin>
+<script>document.documentElement.classList.add('js');try{var t=localStorage.getItem('estol-theme');if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<style>
+@font-face{font-family:"Bricolage Grotesque";src:url(fonts/BricolageGrotesque-var.woff2) format("woff2");font-weight:200 800;font-style:normal;font-display:swap}
+@font-face{font-family:"Martian Mono";src:url(fonts/MartianMono-var.woff2) format("woff2");font-weight:300 700;font-style:normal;font-display:swap}
+
+/* ---- tokens: light = paper and ink; dark = the same at night ---- */
+:root{
+  color-scheme:light;
+  --paper:#F1ECE1; --paper-2:#E9E2D2; --ink:#0C1A2B; --ink-2:#4A5B6D;
+  --rule:rgba(12,26,43,.18); --rule-2:rgba(12,26,43,.08);
+  --accent:#E8451E; --accent-text:#B8320F; --gray:#5E6E80;
+  --panel:#0C1A2B; --panel-ink:#EDE7DA; --panel-dim:#8C9BAD; --panel-rule:rgba(237,231,218,.14); --panel-accent:#F95F32;
+  --shadow:0 1px 0 rgba(12,26,43,.06),0 24px 48px -24px rgba(12,26,43,.35);
+  --grain:.07;
+}
+@media (prefers-color-scheme:dark){:root:where(:not([data-theme="light"])){
+  color-scheme:dark;
+  --paper:#0A1622; --paper-2:#0F2132; --ink:#EDE7DA; --ink-2:#A7B4C4;
+  --rule:rgba(237,231,218,.2); --rule-2:rgba(237,231,218,.08);
+  --accent:#F95F32; --accent-text:#F95F32; --gray:#8C9BAD;
+  --panel:#0F2132; --shadow:0 1px 0 rgba(237,231,218,.05),0 24px 48px -24px rgba(0,0,0,.7); --grain:.05;
+}}
+:root[data-theme="dark"]{
+  color-scheme:dark;
+  --paper:#0A1622; --paper-2:#0F2132; --ink:#EDE7DA; --ink-2:#A7B4C4;
+  --rule:rgba(237,231,218,.2); --rule-2:rgba(237,231,218,.08);
+  --accent:#F95F32; --accent-text:#F95F32; --gray:#8C9BAD;
+  --panel:#0F2132; --shadow:0 1px 0 rgba(237,231,218,.05),0 24px 48px -24px rgba(0,0,0,.7); --grain:.05;
+}
+:root{--sans:"Bricolage Grotesque","Avenir Next","Segoe UI",system-ui,sans-serif;--mono:"Martian Mono",ui-monospace,"SF Mono",Menlo,Consolas,monospace;--max:1180px}
+
+*{box-sizing:border-box}
+html{scroll-behavior:smooth;-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--paper);color:var(--ink);font:400 17px/1.6 var(--sans);font-optical-sizing:auto;-webkit-font-smoothing:antialiased;overflow-x:hidden}
+body::before{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;opacity:var(--grain);
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='200'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 .5 0 0 0 0 .5 0 0 0 0 .5 0 0 0 1 0'/%3E%3C/filter%3E%3Crect width='200' height='200' filter='url(%23n)'/%3E%3C/svg%3E")}
+a{color:inherit;text-decoration-color:var(--accent);text-decoration-thickness:2px;text-underline-offset:3px}
+a:hover{text-decoration-color:currentColor}
+:focus-visible{outline:2px solid var(--accent);outline-offset:3px;border-radius:3px}
+.skip{position:absolute;left:-999px;top:8px;background:var(--ink);color:var(--paper);padding:8px 14px;border-radius:6px;z-index:100}
+.skip:focus{left:8px}
+.wrap{width:min(var(--max),100% - 48px);margin-inline:auto}
+.mono{font-family:var(--mono);font-size:.74rem;letter-spacing:.06em;text-transform:uppercase;color:var(--ink-2)}
+h1,h2,h3{font-family:var(--sans);margin:0;line-height:1.02;letter-spacing:-.025em;font-weight:760;text-wrap:balance}
+h2{font-size:clamp(2rem,4.4vw,3.4rem);margin-bottom:.35em}
+h3{font-size:1.25rem;letter-spacing:-.01em;line-height:1.2;font-weight:700}
+p{margin:0 0 1em;text-wrap:pretty}
+code,.code{font-family:var(--mono);font-size:.84em}
+section{padding:clamp(64px,9vw,120px) 0;scroll-margin-top:70px}
+.lede{font-size:clamp(1.05rem,1.5vw,1.25rem);color:var(--ink-2);max-width:62ch}
+.rule-top{border-top:2px solid var(--ink)}
+
+/* ---- header ---- */
+header.top{position:sticky;top:0;z-index:50;backdrop-filter:blur(14px) saturate(1.2);background:color-mix(in srgb,var(--paper) 84%,transparent);border-bottom:1px solid var(--rule-2)}
+.bar{display:flex;align-items:center;gap:28px;height:64px}
+.logo{height:38px;width:auto;display:block}
+.logo.d{display:none}
+@media (prefers-color-scheme:dark){:root:where(:not([data-theme="light"])) .logo.l{display:none}:root:where(:not([data-theme="light"])) .logo.d{display:block}}
+:root[data-theme="dark"] .logo.l{display:none}:root[data-theme="dark"] .logo.d{display:block}
+nav{margin-left:auto;display:flex;gap:26px;font-size:.95rem}
+nav a{text-decoration:none;color:var(--ink-2);font-weight:500}
+nav a:hover{color:var(--ink)}
+.btn{display:inline-flex;align-items:center;gap:.5em;font:600 .95rem/1 var(--sans);padding:.8em 1.15em;border-radius:999px;border:1.5px solid var(--ink);background:transparent;color:var(--ink);text-decoration:none;cursor:pointer;min-height:40px}
+.btn:hover{background:var(--ink);color:var(--paper)}
+.btn.solid{background:var(--ink);color:var(--paper)}
+.btn.solid:hover{background:var(--accent);border-color:var(--accent);color:#0A1622}
+.icon-btn{width:40px;height:40px;padding:0;justify-content:center}
+.icon-btn svg{width:18px;height:18px}
+@media (max-width:860px){nav{display:none}.bar{gap:12px}.bar .btn.gh{margin-left:auto}}
+
+/* ---- hero ---- */
+.hero{position:relative;padding:clamp(44px,7vw,92px) 0 clamp(56px,8vw,104px);overflow:clip}
+.hero .grid>*{min-width:0}
+.hero .grid{display:grid;grid-template-columns:minmax(0,7fr) minmax(0,5fr);gap:clamp(28px,5vw,72px);align-items:center}
+@media (max-width:980px){.hero .grid{grid-template-columns:minmax(0,1fr)}}
+.eyebrow{display:flex;align-items:center;gap:12px;margin-bottom:26px}
+.eyebrow .keep{text-transform:none}
+.eyebrow i{display:block;width:34px;height:2px;background:var(--accent)}
+h1{font-size:clamp(3.1rem,9.2vw,7.4rem);line-height:.95;letter-spacing:-.034em;font-weight:780;margin-bottom:.3em}
+h1 .u{text-decoration:underline wavy var(--accent);text-decoration-thickness:.045em;text-underline-offset:.17em;text-decoration-skip-ink:none}
+.hero .lede{margin-bottom:30px}
+.install{display:flex;align-items:stretch;max-width:560px;background:var(--panel);color:var(--panel-ink);border-radius:14px;box-shadow:var(--shadow);overflow:hidden}
+.install code{flex:1;padding:17px 18px;font-size:.82rem;white-space:nowrap;overflow-x:auto;scrollbar-width:none}
+.install code::before{content:"$ ";color:var(--panel-accent)}
+.install button{border:0;border-left:1px solid var(--panel-rule);background:transparent;color:var(--panel-ink);font:600 .8rem var(--mono);padding:0 18px;cursor:pointer}
+.install button:hover{background:var(--panel-accent);color:#0A1622}
+.cta{display:flex;flex-wrap:wrap;gap:12px;margin:18px 0 22px}
+.facts{display:flex;flex-wrap:wrap;gap:8px 26px;font:500 .72rem var(--mono);letter-spacing:.04em;color:var(--ink-2)}
+.facts span::before{content:"";display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--accent);margin-right:9px;vertical-align:1px}
+.ring-art{position:absolute;right:-9vw;top:50%;width:min(62vw,760px);transform:translateY(-52%);z-index:-1;opacity:.9;pointer-events:none}
+.ring-art .st{fill:none;stroke:var(--rule);stroke-width:.5}
+@media (max-width:980px){.ring-art{opacity:.45;right:-30vw;top:30%}}
+
+/* lease board */
+.board{background:var(--panel);color:var(--panel-ink);border-radius:18px;box-shadow:var(--shadow);overflow:hidden;font-family:var(--mono);border:1px solid var(--panel-rule)}
+.board-h{display:flex;justify-content:space-between;align-items:center;padding:13px 18px;border-bottom:1px solid var(--panel-rule);font-size:.66rem;letter-spacing:.14em;color:var(--panel-dim);text-transform:uppercase}
+.board-h b{color:var(--panel-ink);font-weight:600}
+.board-h .live{display:flex;align-items:center;gap:8px}
+.board-h .live::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--panel-accent);animation:pulse 1.6s infinite}
+@keyframes pulse{50%{opacity:.25}}
+.rows-h,.r{display:grid;grid-template-columns:24px 78px minmax(0,1fr) 56px 128px;gap:0 12px;align-items:center;padding:0 18px;font-size:.7rem;letter-spacing:.02em}
+.rows-h{height:34px;color:var(--panel-dim);font-size:.58rem;letter-spacing:.14em;text-transform:uppercase;border-bottom:1px solid var(--panel-rule)}
+.r{height:50px;border-bottom:1px solid var(--panel-rule);white-space:nowrap}
+.r:last-child{border-bottom:0}
+.r .b{color:var(--panel-dim)}
+.r .id,.r .pt,.r .sv{transition:opacity .3s}
+.r .sv,.r .pt{color:var(--panel-dim)}
+.r .st{display:flex;align-items:center;gap:8px;font-weight:600;font-size:.66rem;letter-spacing:.08em;text-transform:uppercase;color:var(--panel-dim);justify-self:end}
+.r .st .tm{text-transform:none;letter-spacing:0;font-weight:500}
+.r .st i{display:inline-block;width:17px;height:10px;border-radius:2px;background:var(--panel-accent);opacity:0;transform:translateX(-10px);transition:transform .45s cubic-bezier(.2,.8,.2,1),opacity .3s}
+.r[data-s="ready"] .st,.r[data-s="run"] .st{color:var(--panel-ink)}
+.r[data-s="start"] .st{color:var(--panel-accent);animation:blink .5s steps(2) infinite}
+@keyframes blink{50%{opacity:.35}}
+.r[data-s="ready"] .st i,.r[data-s="run"] .st i{opacity:1;transform:none}
+.r[data-s="idle"] .id,.r[data-s="idle"] .pt,.r[data-s="idle"] .sv{opacity:.18}
+.r[data-s="gone"] .id,.r[data-s="gone"] .pt,.r[data-s="gone"] .sv{opacity:.35}
+.board-f{padding:13px 18px;border-top:1px solid var(--panel-rule);font-size:.62rem;line-height:1.5;color:var(--panel-dim);letter-spacing:.03em}
+@media (max-width:560px){.rows-h,.r{grid-template-columns:20px 70px 52px minmax(0,1fr);gap:0 8px;padding:0 14px}.rows-h .sv,.r .sv{display:none}.r{font-size:.64rem}.r .st{font-size:.58rem}}
+
+/* ---- proof strip ---- */
+.proof{padding:0 0 clamp(56px,8vw,100px)}
+.tiles{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));border-top:2px solid var(--ink)}
+.tile{padding:22px 24px 8px 0;border-right:1px solid var(--rule)}
+.tile:last-child{border-right:0}
+.tile+.tile{padding-left:24px}
+.tile .v{font-size:clamp(2.6rem,5vw,4.1rem);line-height:1;letter-spacing:-.04em;font-weight:800;margin:14px 0 12px}
+.tile p{font-size:.95rem;color:var(--ink-2);margin-bottom:.8em}
+.tile .src{font:500 .64rem var(--mono);letter-spacing:.06em;color:var(--ink-2);text-transform:uppercase}
+@media (max-width:980px){.tiles{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}.tile:nth-child(2){border-right:0}.tile:nth-child(3){padding-left:0}.tile:nth-child(n+3){border-top:1px solid var(--rule);margin-top:10px;padding-top:26px}}
+@media (max-width:540px){.tiles{grid-template-columns:minmax(0,1fr)}.tile{border-right:0;padding-left:0!important;border-top:1px solid var(--rule)}}
+
+/* ---- how it works ---- */
+.how .grid{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,6fr);gap:clamp(28px,5vw,72px);align-items:start}
+@media (max-width:980px){.how .grid{grid-template-columns:minmax(0,1fr)}}
+.steps{list-style:none;padding:0;margin:34px 0 0;counter-reset:s}
+.steps li{display:grid;grid-template-columns:54px 1fr;gap:6px 14px;padding:22px 0;border-top:1px solid var(--rule)}
+.steps li:last-child{border-bottom:1px solid var(--rule)}
+.steps li::before{counter-increment:s;content:"0" counter(s);font:600 .78rem var(--mono);color:var(--accent-text);padding-top:.35em}
+.steps h3{margin-bottom:.3em}
+.steps p{margin:0;color:var(--ink-2);font-size:.98rem}
+.term{background:var(--panel);color:var(--panel-ink);border-radius:16px;box-shadow:var(--shadow);overflow:hidden;border:1px solid var(--panel-rule)}
+.term-h{display:flex;gap:7px;align-items:center;padding:13px 16px;border-bottom:1px solid var(--panel-rule);font:500 .64rem var(--mono);letter-spacing:.1em;color:var(--panel-dim);text-transform:uppercase}
+.term-h i{width:9px;height:9px;border-radius:50%;background:var(--panel-rule)}
+.term-h span{margin-left:8px}
+.term pre{margin:0;padding:20px 22px;white-space:pre-wrap;overflow-wrap:anywhere;font:400 .74rem/1.75 var(--mono);color:var(--panel-ink);tab-size:2}
+.term pre .c{color:var(--panel-dim)}.term pre .k{color:#9FB6CE}.term pre .s{color:#E9C98B}.term pre .p{color:var(--panel-accent)}.term pre .o{color:var(--panel-dim)}
+.term pre + pre{border-top:1px solid var(--panel-rule)}
+.cap{font-size:.84rem;color:var(--ink-2);margin:14px 0 0}
+
+/* ---- benchmarks ---- */
+.bench{background:var(--paper-2)}
+.bench-head{display:grid;grid-template-columns:minmax(0,7fr) minmax(0,5fr);gap:32px;align-items:end;margin-bottom:40px}
+@media (max-width:900px){.bench-head{grid-template-columns:minmax(0,1fr)}}
+.machine{font:500 .72rem/1.7 var(--mono);color:var(--ink-2);letter-spacing:.03em;border-left:2px solid var(--accent);padding-left:16px}
+.filters{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:22px}
+.filters .lbl{font:500 .68rem var(--mono);letter-spacing:.1em;text-transform:uppercase;color:var(--ink-2);margin-right:6px}
+.tab{font:600 .92rem var(--sans);padding:.62em 1.05em;border-radius:999px;border:1.5px solid var(--rule);background:transparent;color:var(--ink);cursor:pointer;min-height:40px}
+.tab small{font:500 .62rem var(--mono);letter-spacing:.06em;opacity:.7;margin-left:.6em}
+.tab:hover{border-color:var(--ink)}
+.tab[aria-pressed="true"]{background:var(--ink);color:var(--paper);border-color:var(--ink)}
+.card{background:var(--paper);border:1px solid var(--rule);border-radius:18px;padding:26px 26px 22px;position:relative}
+:root[data-theme="dark"] .card,.bench .card{box-shadow:none}
+.cards{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:20px}
+@media (max-width:980px){.cards{grid-template-columns:minmax(0,1fr)}}
+.card-h{display:flex;justify-content:space-between;align-items:baseline;gap:12px;margin-bottom:4px}
+.card h3{font-size:1.12rem}
+.card .sub{font:500 .66rem var(--mono);letter-spacing:.06em;color:var(--ink-2);text-transform:uppercase;margin:0 0 20px}
+.tbl-btn{font:500 .64rem var(--mono);letter-spacing:.08em;text-transform:uppercase;background:none;border:1px solid var(--rule);border-radius:999px;padding:6px 11px;color:var(--ink-2);cursor:pointer}
+.tbl-btn:hover,.tbl-btn[aria-pressed="true"]{border-color:var(--ink);color:var(--ink)}
+
+/* chart */
+.chart{--lab:150px}.chart.wide{--lab:176px}
+.crow{display:grid;grid-template-columns:var(--lab) minmax(0,1fr);align-items:center;min-height:40px;border-radius:6px;outline-offset:0}
+.crow:hover,.crow:focus-visible{background:color-mix(in srgb,var(--ink) 5%,transparent)}
+.crow .lab{font-size:.88rem;font-weight:600;line-height:1.15;padding-right:10px;color:var(--ink)}
+.crow .lab small{display:block;font:500 .6rem var(--mono);letter-spacing:.04em;color:var(--ink-2);margin-top:2px;text-transform:uppercase}
+.trk{position:relative;height:40px;margin-right:62px;background-image:linear-gradient(to right,var(--rule-2) 1px,transparent 1px);background-size:calc(100% / var(--ticks)) 100%;border-right:1px solid var(--rule-2)}
+.fill{position:absolute;left:0;top:11px;height:18px;border-radius:0 4px 4px 0;background:var(--gray);width:0;transition:width .7s cubic-bezier(.2,.8,.2,1)}
+.crow.hl .fill{background:var(--accent)}
+.crow:hover .fill,.crow:focus-visible .fill{filter:brightness(1.14)}
+.fill.comp{background:none!important;background-image:repeating-linear-gradient(135deg,var(--gray) 0 1.5px,transparent 1.5px 6px)!important;border:1.5px solid var(--gray);border-left:0}
+.wh{position:absolute;top:19px;height:2px;background:var(--ink);opacity:.55}
+.wh::before,.wh::after{content:"";position:absolute;top:-4px;width:1.5px;height:10px;background:var(--ink)}
+.wh::before{left:0}.wh::after{right:0}
+.val{position:absolute;top:50%;transform:translateY(-50%);font:600 .76rem var(--mono);white-space:nowrap;color:var(--ink);padding-left:9px}
+.trk.bad{background-image:none;border-right:0}
+.bad-strip{position:absolute;inset:11px 0 11px 0;border-radius:4px;background-image:repeating-linear-gradient(45deg,var(--gray) 0 1.5px,transparent 1.5px 6px);opacity:.38}
+.bad-txt{position:absolute;left:10px;top:50%;transform:translateY(-50%);font:600 .64rem/1.3 var(--mono);letter-spacing:.03em;color:var(--ink);background:var(--paper);padding:3px 8px;border-radius:4px;border:1px solid var(--rule);max-width:calc(100% - 14px)}
+.axis{position:relative;display:grid;grid-template-columns:var(--lab) minmax(0,1fr);margin-top:4px}
+.axis div{position:relative;height:20px;margin-right:62px}
+.axis span{position:absolute;transform:translateX(-50%);font:500 .6rem var(--mono);color:var(--ink-2)}
+.axis span:first-child{transform:none}
+.axis-u{font:500 .62rem var(--mono);color:var(--ink-2);letter-spacing:.06em;text-transform:uppercase;margin-top:2px;padding-left:var(--lab)}
+.sep{height:10px}
+@media (max-width:560px){.install code{white-space:normal;word-break:break-all;font-size:.72rem}}
+@media (max-width:620px){.chart,.chart.wide{--lab:104px}.crow .lab{font-size:.8rem}.trk,.axis div{margin-right:54px}.card{padding:20px 16px 18px}}
+.legend{display:flex;flex-wrap:wrap;gap:6px 22px;font-size:.84rem;color:var(--ink-2);margin:0 0 14px}
+.legend i{display:inline-block;width:14px;height:10px;border-radius:2px;margin-right:8px;vertical-align:-1px}
+.key{margin:22px 0 0;display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px 26px;border-top:1px solid var(--rule);padding-top:18px}
+.key dt{font-weight:700;font-size:.88rem;margin-bottom:2px}
+.key dd{margin:0;font-size:.8rem;line-height:1.45;color:var(--ink-2)}
+.read{margin:22px 0 0;padding:18px 22px;border-left:3px solid var(--accent);background:color-mix(in srgb,var(--paper) 70%,transparent);font-size:1rem}
+.read b{font-weight:700}
+.tabletext{overflow-x:auto}
+table.dt{border-collapse:collapse;width:100%;font-size:.86rem;min-width:420px}
+table.dt th,table.dt td{padding:9px 12px 9px 0;text-align:left;border-bottom:1px solid var(--rule);vertical-align:top}
+table.dt th{font:500 .62rem var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--ink-2)}
+table.dt td.n{font-family:var(--mono);font-size:.78rem;white-space:nowrap}
+.tip{position:fixed;z-index:200;pointer-events:none;background:var(--ink);color:var(--paper);padding:11px 14px 12px;border-radius:10px;font-size:.82rem;line-height:1.4;max-width:270px;box-shadow:0 12px 32px -8px rgba(0,0,0,.45);opacity:0;transition:opacity .12s}
+.tip.on{opacity:1}
+.tip .t1{font:700 1.1rem/1.1 var(--mono);letter-spacing:-.01em;margin-bottom:4px}
+.tip .t2{font-weight:600}
+.tip .t3{opacity:.75;font-size:.76rem;margin-top:3px}
+.ten{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,6fr);gap:30px;align-items:center;margin-top:20px}
+@media (max-width:980px){.ten{grid-template-columns:minmax(0,1fr)}}
+.slips{display:grid;grid-template-columns:repeat(10,minmax(0,1fr));gap:6px;margin:18px 0 18px}
+.slips i{display:block;aspect-ratio:2;border-radius:3px;background:var(--accent);position:relative;opacity:0;transform:translateY(10px);transition:opacity .4s,transform .5s cubic-bezier(.2,.8,.2,1)}
+.slips i::after{content:"";position:absolute;inset:28% 14%;background:repeating-linear-gradient(90deg,var(--paper) 0 1.5px,transparent 1.5px 5px);border-radius:2px;opacity:.9}
+.slips.in i{opacity:1;transform:none}
+.ten p{font-size:.95rem;color:var(--ink-2);margin:0 0 .7em}
+.notes{margin:30px 0 0;font-size:.86rem;color:var(--ink-2);max-width:90ch}
+
+/* ---- trade-offs, services, agents, install ---- */
+.cardsx{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0;margin-top:40px;border-top:2px solid var(--ink)}
+.cardsx article{padding:26px 28px 22px 0;border-bottom:1px solid var(--rule)}
+.cardsx article:nth-child(3n+2),.cardsx article:nth-child(3n){padding-left:28px;border-left:1px solid var(--rule)}
+.cardsx h3{margin-bottom:.45em}
+.cardsx p{font-size:.95rem;color:var(--ink-2);margin:0 0 .6em}
+.cardsx .n{font:600 .64rem var(--mono);letter-spacing:.1em;color:var(--accent-text);text-transform:uppercase;display:block;margin-bottom:10px}
+@media (max-width:980px){.cardsx{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}.cardsx article{padding:24px 22px 20px 0!important;border-left:0!important}.cardsx article:nth-child(even){padding-left:22px!important;border-left:1px solid var(--rule)!important}}
+@media (max-width:620px){.cardsx{grid-template-columns:minmax(0,1fr)}.cardsx article{padding:22px 0 18px!important;border-left:0!important}}
+.svc{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-top:38px}
+@media (max-width:980px){.svc{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}}
+.svc div{border:1px solid var(--rule);border-radius:14px;padding:16px 18px;background:var(--paper)}
+.svc b{display:block;font-weight:700;font-size:1.02rem}
+.svc small{display:block;font:500 .62rem var(--mono);letter-spacing:.05em;color:var(--ink-2);text-transform:uppercase;margin-top:6px;line-height:1.6}
+.svc .snap{border-color:var(--ink)}
+.svc .snap small::before{content:"golden image · ";color:var(--accent-text);font-weight:700}
+.agents .grid{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,6fr);gap:clamp(28px,5vw,72px);align-items:center}
+@media (max-width:980px){.agents .grid{grid-template-columns:minmax(0,1fr)}}
+.installs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:20px;margin-top:38px}
+@media (max-width:980px){.installs{grid-template-columns:minmax(0,1fr)}}
+.installs .card{padding:22px 22px 20px}
+.installs h3{margin-bottom:.5em}
+.installs pre{margin:0 0 .9em;background:var(--panel);color:var(--panel-ink);border-radius:10px;padding:14px 15px;font:400 .72rem/1.6 var(--mono);overflow-x:auto;white-space:pre}
+.installs p{font-size:.9rem;color:var(--ink-2);margin:0}
+.status{margin-top:46px;display:grid;grid-template-columns:auto 1fr;gap:12px 28px;align-items:baseline;font-size:.95rem;border-top:1px solid var(--rule);padding-top:26px}
+.status dt{font:600 .66rem var(--mono);letter-spacing:.1em;text-transform:uppercase;color:var(--accent-text)}
+.status dd{margin:0;color:var(--ink-2)}
+@media (max-width:620px){.status{grid-template-columns:minmax(0,1fr)}.status dd{margin-bottom:8px}}
+
+footer{border-top:2px solid var(--ink);padding:44px 0 56px}
+.foot{display:flex;flex-wrap:wrap;gap:28px 60px;justify-content:space-between;align-items:flex-start}
+.foot .logo{height:32px}
+.foot ul{list-style:none;margin:0;padding:0;display:flex;flex-wrap:wrap;gap:10px 28px;font-size:.92rem}
+.foot small{display:block;max-width:60ch;margin-top:18px;color:var(--ink-2);font-size:.8rem;line-height:1.55}
+
+/* ---- motion ---- */
+.js .rv{opacity:0;transform:translateY(18px);transition:opacity .7s ease,transform .8s cubic-bezier(.2,.7,.2,1)}
+.js .rv.in{opacity:1;transform:none}
+.hero .a{animation:up .9s cubic-bezier(.2,.7,.2,1) both}
+@keyframes up{from{opacity:0;transform:translateY(22px)}}
+.hero .a:nth-child(2){animation-delay:.08s}.hero .a:nth-child(3){animation-delay:.16s}.hero .a:nth-child(4){animation-delay:.24s}.hero .a:nth-child(5){animation-delay:.32s}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}.js .rv{opacity:1;transform:none}.slips i{opacity:1;transform:none}}
+noscript .ns{padding:14px 18px;border:1px solid var(--rule);border-radius:10px;margin:0 0 14px;font-size:.9rem}
+@media print{header.top,.ring-art,.install button{display:none}.bench,body{background:#fff}.js .rv{opacity:1;transform:none}.slips i{opacity:1;transform:none}}
+</style>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="top">
+  <div class="wrap bar">
+    <a href="#top" aria-label="estol, home"><img class="logo l" src="brand/estol-horizontal-light.svg" alt="estol" width="117" height="38"><img class="logo d" src="brand/estol-horizontal-dark.svg" alt="" width="117" height="38"></a>
+    <nav aria-label="Sections"><a href="#how">How it works</a><a href="#benchmarks">Benchmarks</a><a href="#tradeoffs">Trade-offs</a><a href="#agents">For agents</a><a href="#install">Install</a></nav>
+    <a class="btn gh" href="https://github.com/tzeelab/estol">GitHub <span aria-hidden="true">↗</span></a>
+    <button class="btn icon-btn" id="theme" type="button" aria-label="Switch between light and dark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 13.4A8.5 8.5 0 1 1 10.6 3a6.7 6.7 0 0 0 10.4 10.4Z"/></svg></button>
+  </div>
+</header>
+
+<main id="main">
+<div id="top"></div>
+<section class="hero" aria-labelledby="h1" style="padding-bottom:clamp(40px,5vw,64px)">
+  <svg class="ring-art" viewBox="0 0 100 100" aria-hidden="true"><path class="st" fill-rule="evenodd" stroke-width=".5" d="M49.65 20.73L11.22 34.72C6.46 36.45 4 41.72 5.73 46.48L16.01 74.72C17.74 79.48 23.01 81.94 27.78 80.2L66.2 66.22C73.54 63.55 69.83 47.14 73.83 45.68L84.02 41.97L84.74 43.93L89.44 42.22L88.16 38.69L96 35.83L92 24.85L84.16 27.71L82.88 24.18L78.17 25.89L78.89 27.85L68.69 31.56C64.69 33.02 56.98 18.06 49.65 20.73M17.34 61.3L11.79 46.05C10.85 43.46 12.19 40.58 14.79 39.64L51.65 26.22C58.98 23.55 66.57 38.2 70.57 36.74L79.59 33.46L80.96 37.22L71.94 40.5C67.94 41.96 71.54 58.06 64.21 60.73L62.64 61.3Z"/></svg>
+  <div class="wrap grid">
+    <div>
+      <p class="mono eyebrow a"><i></i><span>estol (Catalan, said <span class="keep">es-TOL</span>): a fleet</span></p>
+      <h1 id="h1" class="a">One <span class="u">bottle</span> per agent.</h1>
+      <p class="lede a">estol gives each AI coding agent or test run its own throw-away Postgres, MySQL, Redis or any image, on free local ports. From a pre-migrated golden image a lease is ready in about half a second, and it is gone when the command ends.</p>
+      <div class="a">
+        <div class="install"><code id="inst">go install github.com/tzeelab/estol@latest</code><button type="button" data-copy="#inst" aria-label="Copy the install command">copy</button></div>
+        <div class="cta"><a class="btn solid" href="#benchmarks">See the benchmarks <span aria-hidden="true">↓</span></a><a class="btn" href="https://github.com/tzeelab/estol#quickstart">Quickstart</a></div>
+        <div class="facts"><span>MIT</span><span>one Go binary, standard library only</span><span>no daemon, no background process</span></div>
+      </div>
+    </div>
+    <div class="a">
+      <div class="board" role="img" aria-label="A status board of five leases being created, used and removed, one per agent. An illustration, not live data.">
+        <div class="board-h"><b>Lease board</b><span class="live">127.0.0.1</span></div>
+        <div class="rows-h" aria-hidden="true"><span></span><span>lease</span><span class="sv">services</span><span>ports</span><span style="justify-self:end">status</span></div>
+        <div id="board-rows" aria-hidden="true"></div>
+        <div class="board-f">Illustration of five <code>estol run</code> commands. Measured in the five-group comparison: ready in 0.49 s (median, range 0.46 to 0.56 s, n=5).</div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="proof" aria-label="Headline results">
+  <div class="wrap">
+    <div class="tiles">
+      <div class="tile rv"><span class="mono">Shared compose stack · n=5</span><div class="v">24 of 25</div><p>runs gave a different result from a serial run when five agents used one shared compose stack at once.</p><span class="src">Result 1</span></div>
+      <div class="tile rv"><span class="mono">Five agents at once · n=5</span><div class="v">7.59 s</div><p>with a lease each. The same five behind a lock took 17.70 s, so estol finished 2.3 times sooner.</p><span class="src">Result 1</span></div>
+      <div class="tile rv"><span class="mono">Four heavy groups · n=3</span><div class="v">78.70 s</div><p>all four at once, a lease each. Queued behind a lock: 196.37 s, which is 2.5 times longer.</p><span class="src">Result 2</span></div>
+      <div class="tile rv"><span class="mono">Ten at once · 3 rounds</span><div class="v">0 of 10</div><p>runs differed from their baseline run alone, with ten leases up together on one 6 GiB VM.</p><span class="src">Ten runs at once</span></div>
+    </div>
+  </div>
+</section>
+
+<section class="how" id="how" aria-labelledby="how-h">
+  <div class="wrap grid">
+    <div>
+      <p class="mono">How it works</p>
+      <h2 id="how-h">A profile, a golden image, a lease.</h2>
+      <p class="lede">Describe the services once. estol builds the migrated database once, then hands each run a copy of it.</p>
+      <ol class="steps">
+        <li class="rv"><div><h3>Describe the services</h3><p>A <code>.estol.json</code> next to your tests names the services, the migrations that build the schema, and the environment variables your tests read.</p></div></li>
+        <li class="rv"><div><h3>Build a golden image once</h3><p>estol starts a database, runs your migrations against it and commits the result as an image keyed by your migration files. 2.55 s for a schema of 59 migrations, rebuilt only when they change.</p></div></li>
+        <li class="rv"><div><h3>Run the command in its own lease</h3><p><code>estol run -- &lt;tests&gt;</code> starts one container per service with its data on tmpfs, publishes free ports on 127.0.0.1, sets the variables, runs your command, and removes everything when it ends, fails or is interrupted.</p></div></li>
+      </ol>
+    </div>
+    <div class="rv">
+      <div class="term">
+        <div class="term-h"><i></i><i></i><i></i><span>examples/quickstart/.estol.json (one line wrapped)</span></div>
+<pre><span class="c">{</span>
+  <span class="k">"name"</span>: <span class="s">"quickstart"</span>,
+  <span class="k">"ports"</span>: <span class="s">1</span>,
+  <span class="k">"services"</span>: {
+    <span class="k">"db"</span>:    {<span class="k">"kind"</span>: <span class="s">"postgres"</span>, <span class="k">"database"</span>: <span class="s">"app"</span>,
+              <span class="k">"init_sql_files"</span>: [<span class="s">"schema.sql"</span>]},
+    <span class="k">"cache"</span>: {<span class="k">"kind"</span>: <span class="s">"redis"</span>}
+  },
+  <span class="k">"key_paths"</span>: [<span class="s">"schema.sql"</span>],
+  <span class="k">"env"</span>: {
+    <span class="k">"DATABASE_URL"</span>: <span class="s">"{db_dsn}"</span>,
+    <span class="k">"REDIS_ADDR"</span>: <span class="s">"{cache_addr}"</span>,
+    <span class="k">"HTTP_PORT"</span>: <span class="s">"{port0}"</span>
+  }
+<span class="c">}</span></pre>
+<pre><span class="p">$</span> estol run -- sh -c 'echo $DATABASE_URL; echo $REDIS_ADDR; echo $HTTP_PORT'
+<span class="o">estol: building golden image(s) 5cc75d419c05 (first use of this migration set)
+estol: golden image(s) built in 2.4s
+estol: lease cb120b27 ready in 2.87s (cache :35005, db :35006) on docker host unix:///&lt;home&gt;/.colima/agentbed/docker.sock</span>
+postgres://admin:admin@127.0.0.1:35006/app?sslmode=disable
+127.0.0.1:35005
+41467</pre>
+      </div>
+      <p class="cap">Real output of the first run on the tested setup (ports differ per run). A second run took about 0.6 s in total, and nothing was left behind: 0 leases, 0 containers.</p>
+    </div>
+  </div>
+</section>
+
+<section class="bench" id="benchmarks" aria-labelledby="b-h">
+  <div class="wrap">
+    <div class="bench-head">
+      <div>
+        <p class="mono">Benchmarks</p>
+        <h2 id="b-h">What five agents at once cost, and what they save.</h2>
+        <p class="lede">One Go service with 59 migrations, Postgres and Redis, the same compiled test binary in every arm. Wall time is for all agents together; memory is the growth of the VM during the round.</p>
+      </div>
+      <div class="machine">Apple M4 Pro, 24 GB, macOS.<br>One dedicated colima VM: 4 CPU, 6 GiB, docker 29.5.2.<br>Medians, with min to max as whiskers. Repetitions interleaved across arms.</div>
+    </div>
+
+    <div class="filters" role="group" aria-label="Test scenario" id="tabs"></div>
+
+    <div class="cards">
+      <div class="card"><div class="card-h"><h3>Time, all agents at once</h3><button class="tbl-btn" type="button" aria-pressed="false" data-tbl="time">Table</button></div><p class="sub">Wall time · lower is better</p><div id="c-time"></div></div>
+      <div class="card"><div class="card-h"><h3>Memory the VM gained</h3><button class="tbl-btn" type="button" aria-pressed="false" data-tbl="mem">Table</button></div><p class="sub">Increase of VM memory during the round · lower is better</p><div id="c-mem"></div></div>
+    </div>
+    <p class="read" id="reading" aria-live="polite"></p>
+    <dl class="key" id="key"></dl>
+
+    <div class="cards" style="margin-top:20px">
+      <div class="card">
+        <div class="card-h"><h3>Time to a ready database</h3><button class="tbl-btn" type="button" aria-pressed="false" data-tbl="start">Table</button></div>
+        <p class="sub">One at a time · n=5 · stock images</p>
+        <div class="legend" aria-hidden="true"><span><i style="background:var(--gray)"></i>fresh container, no estol</span><span><i style="background:var(--accent)"></i>estol lease, schema already loaded</span></div>
+        <div id="c-start"></div>
+        <p class="cap" style="margin-top:14px">A fresh container is <code>docker run</code> of the stock image until the server answers, with no migrations. The golden image costs 2.7 s once for Postgres and 8.3 s once for MySQL. For Redis a lease is slower: there is nothing to migrate, so it only adds work.</p>
+      </div>
+      <div class="card">
+        <div class="card-h"><h3>Ten runs at once</h3><button class="tbl-btn" type="button" aria-pressed="false" data-tbl="ten">Table</button></div>
+        <p class="sub">10 leases up together · 3 rounds</p>
+        <div class="slips" id="slips" aria-hidden="true"></div>
+        <div id="c-ten"></div>
+        <p class="cap" style="margin-top:14px">Ten runs (4 of group A, 3 of group B, 3 short ones), each in its own lease on a 6 GiB VM. In all three rounds 0 of 10 runs differed from their baseline and 0 leases were left. The VM peaked at 3143 MiB of its 5.8 GiB. The one-after-another figure is computed from the solo baselines, not measured.</p>
+      </div>
+    </div>
+    <p class="notes">Every figure on this page comes from <a href="https://github.com/tzeelab/estol/blob/main/docs/benchmarks.md">docs/benchmarks.md</a>, <a href="https://github.com/tzeelab/estol/blob/main/docs/services.md">docs/services.md</a> or the README. The first names the script behind each figure and says which can be reproduced from the repository; read its section on limits before you quote any of them.</p>
+  </div>
+</section>
+
+<section id="tradeoffs" aria-labelledby="t-h">
+  <div class="wrap">
+    <p class="mono">Trade-offs</p>
+    <h2 id="t-h">Where estol is not the answer.</h2>
+    <p class="lede">The same measurements that favour it also show what it costs. Skip it if one of these describes you.</p>
+    <div class="cardsx">
+      <article class="rv"><span class="n">01 · one agent</span><h3>One test run at a time? Use a shared stack.</h3><p>A compose stack that is already up provisions in 0.03 s; a lease takes 0.49 s. Over five short groups the shared stack finished the same work 2.8 s sooner: estol adds 0.55 s per run, +17%.</p><p>What estol adds there is isolation, and not having to keep a database running.</p></article>
+      <article class="rv"><span class="n">02 · memory</span><h3>Isolation is paid for in memory.</h3><p>Four heavy agents took 1128 MiB of the VM. A shared Postgres with a database per run took 452 MiB for the same work on patched tests: estol used 2.5 times as much.</p><p>The default <code>shared_buffers=32MB</code> took 6.4% off the summed peaks in the variants tried; the figures above were measured at 128MB.</p></article>
+      <article class="rv"><span class="n">03 · cheaper isolation</span><h3>A template database costs less.</h3><p><code>CREATE DATABASE … TEMPLATE</code> per run needed 124 MiB against 554 MiB for five groups, with no image. It isolates databases only, and on the tested service 8 of 12 runs went wrong until two tests stopped creating databases under fixed names.</p></article>
+      <article class="rv"><span class="n">04 · Redis</span><h3>Redis gets nothing from a golden image.</h3><p>A lease is ready in 0.25 s; a fresh Redis container takes 0.13 s. There is no schema to preload, so estol only adds work. It is there so one lease covers every service.</p></article>
+      <article class="rv"><span class="n">05 · evidence</span><h3>One machine, one test subject.</h3><p>The comparison used one private Go service with 59 migrations, up to 5 repetitions per arm, and arms the author wrote (the testcontainers library itself was not run). Differences smaller than the printed ranges mean nothing.</p></article>
+      <article class="rv"><span class="n">06 · platforms</span><h3>Tested on macOS with colima.</h3><p>Linux was checked once, in CI. Docker Desktop, OrbStack and Intel Macs are untested, and Windows is not supported. The release is pre-1.0 and the profile format may change.</p></article>
+    </div>
+  </div>
+</section>
+
+<section id="services" aria-labelledby="s-h" style="padding-top:0">
+  <div class="wrap">
+    <p class="mono">Services</p>
+    <h2 id="s-h">Databases from a snapshot, everything else from scratch.</h2>
+    <p class="lede">Postgres and MySQL start from a golden image that already holds your schema. Redis and any other image start empty, which is the one case where a lease is just a container.</p>
+    <div class="svc">
+      <div class="snap"><b>Postgres 16</b><small>ready in 0.41 s</small></div>
+      <div class="snap"><b>MySQL 8.4</b><small>ready in 0.56 s</small></div>
+      <div><b>Redis 7</b><small>ready in 0.25 s</small></div>
+      <div><b>Any image</b><small>generic service, starts empty</small></div>
+      <div><b>Kafka 3.9</b><small>ready in 3.26 s · 270.6 MiB idle</small></div>
+      <div><b>RabbitMQ</b><small>ready in 2.24 s · 117 MiB idle</small></div>
+      <div><b>MongoDB 7</b><small>ready in 0.75 s · 372 MiB idle</small></div>
+      <div><b>Elasticsearch 8.17</b><small>ready in 6.03 s · 682 MiB idle</small></div>
+    </div>
+    <p class="cap" style="margin-top:16px">Medians of one-at-a-time runs on the same VM with stock images: n=5 for Postgres, MySQL and Redis, n=3 for the rest. Postgres 16 and MySQL 8.4 are the versions tested; MariaDB, MySQL 8.0 and 9 and Postgres 18 are not.</p>
+  </div>
+</section>
+
+<section class="agents" id="agents" aria-labelledby="a-h" style="padding-top:0">
+  <div class="wrap grid">
+    <div>
+      <p class="mono">For AI coding agents</p>
+      <h2 id="a-h">Tell the agent once.</h2>
+      <p class="lede">Paste this into the repository's <code>CLAUDE.md</code> or <code>AGENTS.md</code>. The agent reads its host, port and credentials from the environment, never from a fixed port.</p>
+      <p>In one trial, three coding agents were given a task that did not mention estol and were told to read a <code>CLAUDE.md</code> holding a similar section. All three used estol for every test run. It is one trial with at most three leases at once, not a benchmark.</p>
+    </div>
+    <div class="rv">
+      <div class="term">
+        <div class="term-h"><i></i><i></i><i></i><span>CLAUDE.md</span></div>
+<pre><span class="o">Run integration and e2e tests through estol, never against fixed ports or a shared database:
+  estol run [--profile FILE] -- &lt;the test command&gt;
+Do not start a compose file or `docker run` a database for tests, and do not hard-code database or cache ports.
+Read host, port and credentials from the environment variables the profile defines (`estol check` lists them).
+If estol says "no capacity", retry with --wait 2m; `estol ls` shows who holds the slots.
+Do not edit .estol.json unless the task is about the profile.</span></pre>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="install" aria-labelledby="i-h" style="padding-top:0">
+  <div class="wrap">
+    <div class="rule-top" style="padding-top:clamp(48px,7vw,90px)">
+      <p class="mono">Install</p>
+      <h2 id="i-h">One binary. Bring a docker daemon.</h2>
+      <p class="lede">estol needs a <code>docker</code> CLI and a daemon on the same machine, and it never pulls images: pull what the profile names first. Go 1.23 or newer to build.</p>
+    </div>
+    <div class="installs">
+      <div class="card rv"><h3>With Go</h3><pre id="i1">go install github.com/tzeelab/estol@latest</pre><p>Puts <code>estol</code> in <code>$(go env GOPATH)/bin</code>.</p></div>
+      <div class="card rv"><h3>Release tarball</h3><pre id="i2">grep darwin_arm64 checksums.txt | shasum -a 256 -c -</pre><p>Tarballs for macOS and Linux, arm64 and amd64, and <code>checksums.txt</code> are on the Releases page. The binaries are not notarised.</p></div>
+      <div class="card rv"><h3>From source</h3><pre id="i3">git clone https://github.com/tzeelab/estol
+cd estol &amp;&amp; go build -o estol .</pre><p>Then <code>cd examples/quickstart &amp;&amp; ../../estol check</code>. <code>check</code> needs no docker.</p></div>
+    </div>
+    <dl class="status">
+      <dt>Status</dt><dd>Pre-1.0. Tested on one setup, and every number on this page comes from one machine.</dd>
+      <dt>Security</dt><dd>A profile is code: its <code>migrate</code> commands run on your machine with your rights. Read it before you run estol in a repository you did not write.</dd>
+      <dt>Name</dt><dd>estol is Catalan for a fleet or a flock, said es-TOL. When the name was chosen, PyPI, crates.io, Homebrew and Debian had no package of that exact name, and the GitHub repositories called estol were small and unrelated. It is also an aviation term (eSTOL). No trademark register has been searched.</dd>
+    </dl>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap foot">
+    <div><img class="logo l" src="brand/estol-horizontal-light.svg" alt="estol" width="98" height="32"><img class="logo d" src="brand/estol-horizontal-dark.svg" alt="estol" width="98" height="32"><small>MIT licence. Fonts: Bricolage Grotesque and Martian Mono, SIL Open Font License 1.1.</small></div>
+    <ul>
+      <li><a href="https://github.com/tzeelab/estol">GitHub</a></li>
+      <li><a href="https://github.com/tzeelab/estol/blob/main/docs/benchmarks.md">Benchmarks</a></li>
+      <li><a href="https://github.com/tzeelab/estol/blob/main/docs/design.md">Design</a></li>
+      <li><a href="https://github.com/tzeelab/estol/blob/main/docs/services.md">Services</a></li>
+      <li><a href="https://github.com/tzeelab/estol/blob/main/SECURITY.md">Security</a></li>
+    </ul>
+  </div>
+</footer>
+
+<div class="tip" id="tip" role="tooltip"></div>
+
+<script type="application/json" id="bench">
+{
+ "arms":{
+  "estol":{"name":"estol","short":"estol","desc":"Postgres and Redis from a pre-migrated golden image, one lease per run","hl":true},
+  "perrun":{"name":"Per-run containers","short":"Per-run containers","desc":"A hand-written testcontainers-style harness: a fresh tuned Postgres and Redis per run, migrate, own ports, removed afterwards. The testcontainers library itself was not run."},
+  "tmpl":{"name":"Template database","short":"Template database","desc":"One shared tuned Postgres, a database per run made from a migrated template, a Redis container per run."},
+  "composeq":{"name":"Shared compose, queued","short":"Compose, queued","desc":"The service's own compose stack with fixed ports, plus a lock so concurrent agents wait their turn."},
+  "compose":{"name":"Shared compose","short":"Compose, shared","desc":"The service's own compose stack: stock Postgres on tmpfs, kept up, migrate before each run, fixed ports."}
+ },
+ "scenarios":[
+  {"id":"short","tab":"Five short groups","sub":"n=5","agents":"five",
+   "time":{"unit":"s","max":25,"step":5,"rows":[
+     {"arm":"estol","v":"7.59","lo":"7.07","hi":"8.08"},
+     {"arm":"perrun","v":"7.58","lo":"7.58","hi":"7.60"},
+     {"arm":"tmpl","v":"9.13","lo":"8.13","hi":"10.15"},
+     {"arm":"composeq","v":"17.70","lo":"17.16","hi":"18.76"},
+     {"arm":"compose","bad":"24 of 25 runs differ","tip":"24 of 25 runs gave a different result from the serial run."}]},
+   "mem":{"unit":"MiB","max":800,"step":200,"rows":[
+     {"arm":"estol","v":"554"},
+     {"arm":"perrun","v":"557"},
+     {"arm":"tmpl","v":"124"},
+     {"arm":"composeq","v":"42"},
+     {"arm":"compose","bad":"the runs collapse","tip":"+33 MiB was measured, but the runs collapsed, so it is not a cost."}]},
+   "read":"estol ties a hand-written per-run container harness (7.59 against 7.58 s, +554 against +557 MiB) and finishes 2.3 times sooner than a shared stack made to queue (17.70 s). The shared stack on its own gave wrong results in 24 of 25 runs. A template database needs less memory (+124 MiB) and took 9.13 s."},
+  {"id":"heavy","tab":"Four heavy groups","sub":"n=3","agents":"four",
+   "time":{"unit":"s","max":250,"step":50,"rows":[
+     {"arm":"estol","v":"78.70","lo":"78.25","hi":"79.22"},
+     {"arm":"perrun","v":"78.69","lo":"78.18","hi":"79.74"},
+     {"arm":"tmpl","bad":"8 of 12 runs differ","tip":"8 of 12 runs gave a different result, so the wall time of those rounds (77.74 s) is not a timing."},
+     {"arm":"composeq","v":"196.37","lo":"194.31","hi":"196.86"},
+     {"arm":"compose","skip":"not run again","tip":"Not run again: it collapsed with five groups at once (result 1)."}]},
+   "mem":{"unit":"MiB","max":1500,"step":500,"rows":[
+     {"arm":"estol","v":"1123"},
+     {"arm":"perrun","v":"1061"},
+     {"arm":"tmpl","bad":"8 of 12 runs differ","tip":"+369 MiB was measured, but 8 of 12 runs were wrong, so it is not a cost."},
+     {"arm":"composeq","v":"178"},
+     {"arm":"compose","skip":"not run again","tip":"Not run again: it collapsed with five groups at once (result 1)."}]},
+   "read":"Four heavy groups at once take 78.70 s with estol against 196.37 s queued, 2.5 times sooner, and about the same as per-run containers (78.69 s). The template database gave wrong results in 8 of 12 runs because some tests create databases under fixed names. estol pays for this in memory: +1123 MiB."},
+  {"id":"patched","tab":"Heavy, tests patched","sub":"n=2","agents":"four",
+   "time":{"unit":"s","max":120,"step":40,"rows":[
+     {"arm":"estol","v":"77.11","lo":"77.11","hi":"77.66"},
+     {"arm":"tmpl","v":"79.68","lo":"79.68","hi":"79.69"}]},
+   "mem":{"unit":"MiB","max":1500,"step":500,"rows":[
+     {"arm":"estol","v":"1128"},
+     {"arm":"tmpl","v":"452"}]},
+   "read":"After a patch of 7 lines added and 5 removed, so that no test names a database of its own, a shared Postgres with a database per run keeps pace (79.68 s against 77.11 s with four agents) and takes about 40% of the memory (+452 against +1128 MiB). Only these two arms were run again."}
+ ],
+ "start":{"unit":"s","max":5,"step":1,"groups":[
+   {"svc":"Postgres","fresh":{"v":"0.73","lo":"0.73","hi":"0.77"},"lease":{"v":"0.41","lo":"0.30","hi":"0.44"}},
+   {"svc":"MySQL 8.4","fresh":{"v":"4.21","lo":"4.19","hi":"4.27"},"lease":{"v":"0.56","lo":"0.56","hi":"0.60"}},
+   {"svc":"Redis","fresh":{"v":"0.13","lo":"0.12","hi":"0.14"},"lease":{"v":"0.25","lo":"0.23","hi":"0.26"}}]},
+ "ten":{"unit":"s","max":600,"step":100,"rows":[
+   {"k":"Ten at once","sub":"measured, 3 rounds","v":"99.7","lo":"97.6","hi":"99.7","hl":true},
+   {"k":"One after another","sub":"computed, not measured","v":"460","comp":true}]}
+}
+</script>
+
+<script>
+(function(){
+'use strict';
+var $=function(s,r){return(r||document).querySelector(s)},$$=function(s,r){return Array.prototype.slice.call((r||document).querySelectorAll(s))};
+function el(tag,cls,txt){var e=document.createElement(tag);if(cls)e.className=cls;if(txt!=null)e.textContent=txt;return e}
+var reduce=matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+/* theme */
+$('#theme').addEventListener('click',function(){
+  var r=document.documentElement,dark=r.dataset.theme?r.dataset.theme==='dark':matchMedia('(prefers-color-scheme: dark)').matches;
+  r.dataset.theme=dark?'light':'dark';try{localStorage.setItem('estol-theme',r.dataset.theme)}catch(e){}
+});
+/* copy */
+$$('[data-copy]').forEach(function(b){b.addEventListener('click',function(){
+  var t=$(b.dataset.copy).textContent;
+  (navigator.clipboard?navigator.clipboard.writeText(t):Promise.reject()).then(function(){b.textContent='copied';setTimeout(function(){b.textContent='copy'},1400)},function(){b.textContent='press ctrl+c';var r=document.createRange();r.selectNodeContents($(b.dataset.copy));var s=getSelection();s.removeAllRanges();s.addRange(r)});
+})});
+/* reveal on scroll */
+if('IntersectionObserver' in window){var io=new IntersectionObserver(function(es){es.forEach(function(e){if(e.isIntersecting){e.target.classList.add('in');io.unobserve(e.target)}})},{threshold:.12,rootMargin:'0px 0px -6% 0px'});$$('.rv').forEach(function(n){io.observe(n)})}else{$$('.rv').forEach(function(n){n.classList.add('in')})}
+
+/* ---------- lease board ---------- */
+(function(){
+  var host=$('#board-rows');if(!host)return;
+  var hex=function(){var s='';for(var i=0;i<8;i++)s+='0123456789abcdef'[Math.random()*16|0];return s};
+  var ready=['0.46','0.47','0.49','0.51','0.49','0.55'];
+  var rows=[],base=35004;
+  for(var i=0;i<5;i++){
+    var r=el('div','r');r.dataset.s='idle';
+    var b=el('span','b','0'+(i+1)),id=el('span','id','--------'),sv=el('span','sv','pg+redis'),pt=el('span','pt',':-----'),st=el('span','st'),ic=el('i'),tx=el('span','',''),tm=el('span','tm','');
+    st.appendChild(ic);st.appendChild(tx);st.appendChild(tm);
+    [b,id,sv,pt,st].forEach(function(c){r.appendChild(c)});host.appendChild(r);rows.push({r:r,id:id,pt:pt,tx:tx,tm:tm})
+  }
+  function set(o,s,t,m){o.r.dataset.s=s;o.tx.textContent=t;o.tm.textContent=m||''}
+  function snap(){rows.forEach(function(o,i){o.id.textContent=hex();o.pt.textContent=':'+(35000+i*2+((Math.random()*40|0)*2));set(o,'ready','ready ',ready[i%ready.length]+' s')})}
+  if(reduce){snap();return}
+  rows.forEach(function(o){set(o,'idle','')});
+  function sleep(ms){return new Promise(function(r){setTimeout(r,ms)})}
+  async function loop(o,i){
+    await sleep(500+i*650);
+    for(;;){
+      while(document.hidden)await sleep(800);
+      o.id.textContent=hex();o.pt.textContent=':'+(35000+(Math.random()*480|0)*2);set(o,'start','starting');
+      await sleep(430+Math.random()*120);
+      set(o,'ready','ready ',ready[Math.random()*ready.length|0]+' s');
+      await sleep(1300);set(o,'run','running');
+      await sleep(2000+Math.random()*2600);
+      set(o,'gone','removed');await sleep(1400);
+      set(o,'idle','');o.id.textContent='--------';o.pt.textContent=':-----';await sleep(500+Math.random()*1400);
+    }
+  }
+  rows.forEach(loop);
+})();
+
+/* ---------- charts ---------- */
+var D=JSON.parse($('#bench').textContent);
+var num=function(s){return parseFloat(s)};
+var fmtv=function(s,u){return(u==='MiB'?'+':'')+s+' '+u};
+var tip=$('#tip');
+function showTip(target,x,y){
+  var d=target._tip;if(!d)return;tip.replaceChildren();
+  tip.appendChild(el('div','t1',d.v));tip.appendChild(el('div','t2',d.name));
+  d.lines.forEach(function(l){tip.appendChild(el('div','t3',l))});
+  tip.classList.add('on');
+  var w=tip.offsetWidth,h=tip.offsetHeight,px=Math.min(Math.max(8,x+14),innerWidth-w-8),py=y-h-14;if(py<8)py=y+18;
+  tip.style.left=px+'px';tip.style.top=py+'px';
+}
+function hideTip(){tip.classList.remove('on')}
+function bindTip(row,d){
+  row._tip=d;row.tabIndex=0;
+  row.addEventListener('pointermove',function(e){showTip(row,e.clientX,e.clientY)});
+  row.addEventListener('pointerleave',hideTip);
+  row.addEventListener('focus',function(){var b=row.getBoundingClientRect();showTip(row,b.left+b.width*.55,b.top+4)});
+  row.addEventListener('blur',hideTip);
+}
+function axis(host,spec){
+  var n=Math.round(spec.max/spec.step),a=el('div','axis'),pl=el('div');a.appendChild(el('b'));
+  for(var i=0;i<=n;i++){var s=el('span','',String(i*spec.step));s.style.left=(i/n*100)+'%';pl.appendChild(s)}
+  a.appendChild(pl);host.appendChild(a);
+  var u=el('div','axis-u',spec.unit==='s'?'seconds':'MiB');host.appendChild(u);
+  return n
+}
+function track(spec,n){var t=el('div','trk');t.style.setProperty('--ticks',n);return t}
+function bar(t,spec,r,cls){
+  var max=spec.max,w=num(r.v)/max*100,f=el('div','fill'+(cls||''));t.appendChild(f);
+  requestAnimationFrame(function(){requestAnimationFrame(function(){f.style.width=w+'%'})});
+  var end=w;
+  if(r.lo!=null&&r.hi!=null&&r.lo!==r.hi){var wh=el('div','wh');wh.style.left=(num(r.lo)/max*100)+'%';wh.style.width=((num(r.hi)-num(r.lo))/max*100)+'%';t.appendChild(wh);end=Math.max(end,num(r.hi)/max*100)}
+  var v=el('div','val',fmtv(r.v,spec.unit));v.style.left=end+'%';t.appendChild(v);
+}
+function badStrip(t,txt,skip){t.classList.add('bad');t.appendChild(el('div','bad-strip'));t.appendChild(el('div','bad-txt',(skip?'':'wrong results · ')+txt))}
+function hbars(host,spec,opts){
+  host.replaceChildren();var chart=el('div','chart');host.appendChild(chart);
+  var n=Math.round(spec.max/spec.step);
+  spec.rows.forEach(function(r){
+    var a=D.arms[r.arm],row=el('div','crow'+(a.hl?' hl':'')),lab=el('div','lab',a.short),t=track(spec,n);
+    row.appendChild(lab);row.appendChild(t);chart.appendChild(row);
+    var lines=[];
+    if(r.bad||r.skip){var why=r.bad||r.skip;badStrip(t,why,!!r.skip);lines=[r.tip||why,a.desc];row.setAttribute('aria-label',a.name+': '+(r.skip?'not run again':'wrong results')+', '+(r.tip||why));bindTip(row,{v:r.skip?'not run again':'wrong results',name:a.name,lines:lines})}
+    else{bar(t,spec,r);
+      lines=[(r.lo!=null&&r.lo!==r.hi?'range '+r.lo+' to '+r.hi+' '+spec.unit+' · ':'')+(opts.n?('n='+opts.n):''),a.desc].filter(Boolean);
+      row.setAttribute('aria-label',a.name+': '+fmtv(r.v,spec.unit)+(r.lo!=null&&r.lo!==r.hi?', range '+r.lo+' to '+r.hi:''));
+      bindTip(row,{v:fmtv(r.v,spec.unit),name:a.name,lines:lines})}
+  });
+  axis(chart,spec);
+}
+function tableFor(host,head,rows){
+  host.replaceChildren();var w=el('div','tabletext'),t=el('table','dt'),th=el('thead'),tr=el('tr');
+  head.forEach(function(h){tr.appendChild(el('th','',h))});th.appendChild(tr);t.appendChild(th);
+  var tb=el('tbody');rows.forEach(function(r){var x=el('tr');r.forEach(function(c,i){x.appendChild(el('td',i>0?'n':'',c))});tb.appendChild(x)});t.appendChild(tb);w.appendChild(t);host.appendChild(w)
+}
+var state={sc:0,tbl:{time:false,mem:false,start:false,ten:false}};
+function scRows(spec,unit){return spec.rows.map(function(r){var a=D.arms[r.arm];return (r.bad||r.skip)?[a.name,r.skip?'not run again':'wrong results',r.tip||r.bad,'']:[a.name,fmtv(r.v,unit),r.lo!=null&&r.lo!==r.hi?r.lo+' to '+r.hi:'',a.desc.slice(0,0)]})}
+function renderScenario(){
+  var s=D.scenarios[state.sc];
+  $$('#tabs .tab').forEach(function(b,i){b.setAttribute('aria-pressed',String(i===state.sc))});
+  var n=s.sub.replace('n=','');
+  ['time','mem'].forEach(function(k){
+    var host=$('#c-'+k);
+    if(state.tbl[k])tableFor(host,['Arm','Value','Range (min to max)',''],scRows(s[k],s[k].unit));else hbars(host,s[k],{n:n});
+  });
+  $('#reading').replaceChildren(el('b','','Reading: '),document.createTextNode(s.read));
+  var key=$('#key');key.replaceChildren();
+  var used={};s.time.rows.concat(s.mem.rows).forEach(function(r){used[r.arm]=1});
+  Object.keys(D.arms).forEach(function(k){if(!used[k])return;var a=D.arms[k];var g=el('div');g.appendChild(el('dt','',a.name));g.appendChild(el('dd','',a.desc));key.appendChild(g)});
+}
+function renderStart(){
+  var host=$('#c-start'),spec=D.start;
+  if(state.tbl.start){var rows=[];spec.groups.forEach(function(g){rows.push([g.svc+', fresh container',g.fresh.v+' s',g.fresh.lo+' to '+g.fresh.hi]);rows.push([g.svc+', estol lease',g.lease.v+' s',g.lease.lo+' to '+g.lease.hi])});tableFor(host,['Setup','Median','Range (min to max)'],rows);return}
+  host.replaceChildren();var chart=el('div','chart');host.appendChild(chart);var n=Math.round(spec.max/spec.step);
+  spec.groups.forEach(function(g,gi){
+    [['fresh',g.fresh,0],['lease',g.lease,1]].forEach(function(p){
+      var row=el('div','crow'+(p[2]?' hl':'')),lab=el('div','lab',p[2]?'':g.svc),t=track(spec,n);
+      row.appendChild(lab);row.appendChild(t);chart.appendChild(row);bar(t,spec,p[1]);
+      var nm=g.svc+(p[2]?', estol lease':', fresh container');
+      row.setAttribute('aria-label',nm+': '+p[1].v+' s, range '+p[1].lo+' to '+p[1].hi);
+      bindTip(row,{v:p[1].v+' s',name:nm,lines:['range '+p[1].lo+' to '+p[1].hi+' s · n=5']});
+    });
+    if(gi<spec.groups.length-1)chart.appendChild(el('div','sep'));
+  });
+  axis(chart,spec);
+}
+function renderTen(){
+  var host=$('#c-ten'),spec=D.ten;
+  if(state.tbl.ten){tableFor(host,['Setup','Wall time','Range (min to max)'],spec.rows.map(function(r){return[r.k+' ('+r.sub+')',(r.comp?'about ':'')+r.v+' s',r.lo?r.lo+' to '+r.hi:'']}));return}
+  host.replaceChildren();var chart=el('div','chart wide');host.appendChild(chart);var n=Math.round(spec.max/spec.step);
+  spec.rows.forEach(function(r){
+    var row=el('div','crow'+(r.hl?' hl':'')),lab=el('div','lab',r.k),sm=el('small','',r.sub);lab.appendChild(sm);var t=track(spec,n);
+    row.appendChild(lab);row.appendChild(t);chart.appendChild(row);bar(t,spec,r,r.comp?' comp':'');
+    if(r.comp)$('.val',t).textContent='about '+r.v+' s';
+    var nm=r.k+' ('+r.sub+')';row.setAttribute('aria-label',nm+': '+r.v+' seconds');
+    bindTip(row,{v:(r.comp?'about ':'')+r.v+' s',name:nm,lines:r.comp?['4 × 59.3 + 3 × 70.5 + 3 × 3.8 s, from the solo baselines']:['rounds: 97.6, 99.7 and 99.7 s']});
+  });
+  axis(chart,spec);
+}
+var tabs=$('#tabs');tabs.appendChild(el('span','lbl','Scenario'));
+D.scenarios.forEach(function(s,i){var b=el('button','tab',s.tab);b.type='button';var sm=el('small','',s.sub);b.appendChild(sm);b.addEventListener('click',function(){state.sc=i;renderScenario()});tabs.appendChild(b)});
+$$('.tbl-btn').forEach(function(b){b.addEventListener('click',function(){var k=b.dataset.tbl;state.tbl[k]=!state.tbl[k];b.setAttribute('aria-pressed',String(state.tbl[k]));b.textContent=state.tbl[k]?'Chart':'Table';if(k==='time'||k==='mem')renderScenario();else if(k==='start')renderStart();else renderTen()})});
+renderScenario();renderStart();renderTen();
+/* ten slips light up when scrolled into view */
+(function(){var s=$('#slips');for(var i=0;i<10;i++){var x=el('i');x.style.transitionDelay=(i*70)+'ms';s.appendChild(x)}
+  if('IntersectionObserver' in window&&!reduce){new IntersectionObserver(function(es,o){if(es[0].isIntersecting){s.classList.add('in');o.disconnect()}},{threshold:.4}).observe(s)}else s.classList.add('in')})();
+})();
+</script>
+<noscript><div class="wrap"><p class="ns">The charts need JavaScript. Every number on this page is in docs/benchmarks.md of the repository.</p></div></noscript>
+</body>
+</html>
