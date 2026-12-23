@@ -108,7 +108,7 @@ A lease runs the image's own entrypoint and command (or `command`) as that owner
 
 `estol reset ID [SERVICE...]` puts the services of a lease that have a golden image back to it: the container is removed and a new one started from the golden image with the same host ports, labels and expiry. Files under `key_paths` that changed since the lease was made are built into a new golden image first, so a reset also loads a changed fixture. It does not touch services without a golden image, and a service that is not running cannot be reset (its host ports were chosen by docker and are not known any more): use `down` and `up`. Postgres and MySQL can be reset too.
 
-For Elasticsearch use `"ready_cmd": ["curl", "-sf", "localhost:9200/_cluster/health?wait_for_status=yellow&timeout=1s"]`. With a plain `_cluster/health` the lease can be called ready before the restored indices are, and a count right after `up` or `reset` was seen to fail once.
+For Elasticsearch use `"ready_cmd": ["curl", "-sf", "localhost:9200/_cluster/health?wait_for_status=yellow&timeout=1s"]`. A plain `_cluster/health` does not wait for the restored indices, so the lease can be called ready before they can be queried; the bench script uses this form and counted the documents right after every `up` and `reset`.
 
 Measured with `bench/services_snapshot.sh 3` (the MongoDB and Elasticsearch profiles of the section "Plain docker against estol", the 400000 and 25000 documents of "Loading data into a lease"; wall time of the estol command, n=3 and a warm-up, median [min..max], 2026-12-23):
 
