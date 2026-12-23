@@ -1201,3 +1201,54 @@ func TestGenericBuildArgs(t *testing.T) {
 		t.Errorf("the build runs the image's own entrypoint: %s", got)
 	}
 }
+
+func TestCopyResultAndStoppedCleanly(t *testing.T) {
+	d := t.TempDir()
+	p := loadJSON(t, d, `{"name":"x","services":{"g":{"kind":"generic","image":"m:1","memory":"512m","ports":{"a":1},"snapshot":"/data"}}}`)
+	s := p.Svcs[0]
+	for out, want := range map[string]string{
+		"EMPTY":        "holds no file",
+		"BIG 512000":   "500 MiB and does not fit the tmpfs of a lease (320 MiB",
+		"garbage":      "cannot read the owner and size",
+		"x:y 5":        "cannot read the owner and size",
+		"999:998 2048": "",
+	} {
+		owner, size, err := copyResult(s, out)
+		if want == "" {
+			if err != nil || owner != "999:998" || size != 2 {
+				t.Errorf("%q: %q %d %v", out, owner, size, err)
+			}
+		} else if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%q: want error containing %q, got %v", out, want, err)
+		}
+	}
+	for _, c := range []struct {
+		kind, st string
+		ok       bool
+	}{
+		{"generic", "false 0", true}, {"generic", "false 143", true}, {"generic", "true 137", false}, {"generic", "false 137", false}, {"generic", "true 143", false},
+		{"postgres", "false 0", true}, {"postgres", "false 143", false}, {"mysql", "true 0", false}, {"generic", "", false},
+	} {
+		if got := stoppedCleanly(c.kind, c.st); got != c.ok {
+			t.Errorf("stoppedCleanly(%s, %q) = %v", c.kind, c.st, got)
+		}
+	}
+}
+
+func TestSnapshotFieldIsRefusedWhereItMeansNothing(t *testing.T) {
+	d := t.TempDir()
+	bad := map[string]string{
+		`{"name":"x","services":{"p":{"kind":"postgres","snapshot":"/data"}}}`:                                                "snapshot does not apply to kind postgres",
+		`{"name":"x","services":{"p":{"kind":"mysql","snapshot":"/data"}}}`:                                                   "snapshot does not apply to kind mysql",
+		`{"name":"x","services":{"g":{"kind":"generic","image":"m:1","ports":{"a":1},"snapshot":"/data","tmpfs":["/data"]}}}`: "snapshot directory",
+		`{"name":"x","services":{"g":{"kind":"generic","image":"m:1","ports":{"a":1},"snapshot":"/data/db/"}}}`:               "path.Clean",
+		`{"name":"x","services":{"g":{"kind":"generic","image":"m:1","ports":{"a":1},"snapshot":"/data/./db"}}}`:              "path.Clean",
+		`{"name":"x","services":{"g":{"kind":"generic","image":"m:1","ports":{"a":1},"snapshot":"/data/.."}}}`:                "path.Clean",
+		`{"name":"x","services":{"g":{"kind":"generic","image":"m:1","ports":{"a":1},"snapshot":"//"}}}`:                      "path.Clean",
+	}
+	for body, want := range bad {
+		if _, _, err := LoadProfile(write(t, d, "bad.json", body), d); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: want error containing %q, got %v", body, want, err)
+		}
+	}
+}

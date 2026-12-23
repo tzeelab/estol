@@ -531,6 +531,9 @@ func cmdReset(args []string) int {
 		return 1
 	}
 	if err != nil {
+		if len(done) > 0 {
+			fmt.Fprintf(os.Stderr, "estol: reset so far: %s\n", strings.Join(done, ", "))
+		}
 		if err == errInterrupted {
 			return in.code()
 		}
@@ -613,10 +616,16 @@ func cmdGC(args []string) int {
 	if err != nil {
 		return fail(err)
 	}
-	gone, err := app.Reap(time.Now())
+	lk, err := LockFile(app.State+"/admit.lock", 2*time.Minute, nil) // not while a reset replaces the containers of a lease
 	if err != nil {
 		return fail(err)
 	}
+	gone, err := app.Reap(time.Now())
+	lk.Unlock()
+	if err != nil {
+		return fail(err)
+	}
+	gone = append(gone, app.ReapBuildVolumes(time.Now())...)
 	n, _ := app.PruneGolden(*keep)
 	fmt.Printf("removed %d leases/builds, pruned %d golden images\n", len(gone), n)
 	return 0

@@ -39,7 +39,7 @@ A field that does not apply to the kind is an error.
 | `ready_port` | generic | name from `ports`. Default: the only or lowest port. Needed with several ports unless `ready_cmd` is set |
 | `ready_cmd` | generic | command run in the container; ready when it exits 0 |
 | `ready_timeout` | generic | seconds, 1 to 600. Default 60. Also the time a golden build waits for a service with `snapshot` |
-| `snapshot` | generic | absolute path of the data directory in the image. The service gets a golden image of that directory, built once with `migrate` against it, and each lease starts with a copy of it on a tmpfs. Not with a port `0`. See [services.md](services.md#generic-services-with-a-snapshot) |
+| `snapshot` | generic | absolute path of the data directory in the image. The service gets a golden image of that directory, built once with `migrate` against it, and each lease starts with a copy of it on a tmpfs. Not with a port `0`; a path that is not clean (a trailing `/`, `.` or `..`), `/`, or one that a `tmpfs` entry lies in is an error. See [services.md](services.md#generic-services-with-a-snapshot) |
 
 Redis takes only `image` and `memory` (it starts with no persistence and `/data` on tmpfs). For MySQL a user other than `root` is created with all rights on `database` and `databases`; the `root` password is the profile's `password` (default `root`). Defaults of `args`: Postgres `fsync=off`, `synchronous_commit=off`, `full_page_writes=off`, `max_connections=200`, `max_wal_size=256MB`, `shared_buffers=32MB`, `listen_addresses=*`; MySQL no binary log, no performance schema, a 32 MiB buffer pool, doublewrite off, `innodb_flush_log_at_trx_commit=0`, 200 connections.
 

@@ -299,7 +299,7 @@ func pidAlive(pid int) bool {
 	return err == nil || err == syscall.EPERM
 }
 
-// Reap removes dead leases, expired build containers and expired build volumes. It returns the ids removed.
+// Reap removes dead leases and expired build containers. It returns the ids removed. It returns the ids removed.
 func (a *App) Reap(now time.Time) ([]string, error) {
 	leases, builds, err := a.List()
 	if err != nil {
@@ -322,17 +322,26 @@ func (a *App) Reap(now time.Time) ([]string, error) {
 			gone = append(gone, b.ID)
 		}
 	}
-	// the named volume of a generic snapshot build that crashed (a finished or interrupted build removes its own)
-	if out, err := a.cleanup().Run(30*time.Second, "volume", "ls", "--filter", "label="+lRole+"=build", "--format", `{{.Name}} {{.Label "`+lExpires+`"}}`); err == nil {
-		for _, line := range strings.Split(out, "\n") {
-			if f := strings.Fields(line); len(f) == 2 && now.After(unixTime(f[1])) {
-				if _, err := a.cleanup().Run(60*time.Second, "volume", "rm", "-f", f[0]); err == nil {
-					gone = append(gone, f[0])
-				}
+	return gone, nil
+}
+
+// ReapBuildVolumes removes the named volumes of generic snapshot builds that crashed: a finished or interrupted build
+// removes its own, and one still within its 45 minutes is left alone. gc runs it, and Up does not: it is one more docker
+// call under the admission lock, for a leftover that only a crash makes.
+func (a *App) ReapBuildVolumes(now time.Time) []string {
+	var gone []string
+	out, err := a.cleanup().Run(30*time.Second, "volume", "ls", "--filter", "label="+lRole+"=build", "--format", `{{.Name}} {{.Label "`+lExpires+`"}}`)
+	if err != nil {
+		return nil
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if f := strings.Fields(line); len(f) == 2 && now.After(unixTime(f[1])) {
+			if _, err := a.cleanup().Run(60*time.Second, "volume", "rm", "-f", f[0]); err == nil {
+				gone = append(gone, f[0])
 			}
 		}
 	}
-	return gone, nil
+	return gone
 }
 
 // cleanup is docker without the interrupt signal: removing what we made must still work after Ctrl-C.
@@ -373,51 +382,64 @@ func (a *App) Down(id string) error {
 // with the same labels and the same expiry: what a test that changed its data needs before the next one. Files named by
 // key_paths that changed since the lease was made are built into a new golden image first, which is how a changed
 // fixture is loaded. names empty: every service with a golden image. A service that is not running has no known host
-// ports (they were chosen by docker), so it cannot be reset; use down and up.
+// ports (they were chosen by docker), so it cannot be reset; use down and up. The containers are replaced one after
+// another under the admission lock, so that no other estol takes the lease for broken between the removal and the start.
+// The names of the services reset so far are returned even with an error.
 func (a *App) Reset(p Profile, repo, id string, names []string) ([]string, error) {
 	if !idRe.MatchString(id) {
 		return nil, fmt.Errorf("lease id %q is not 8 hex characters", id)
 	}
-	l, err := a.Find(id)
-	if err != nil {
-		return nil, err
-	}
-	if l == nil {
-		return nil, errNoLease
-	}
-	if l.Legacy {
-		return nil, fmt.Errorf("lease %s was made by an older version: down and up", id)
-	}
-	if l.Profile != p.Name {
-		return nil, fmt.Errorf("lease %s is of profile %q, not %q (--profile says which file)", id, l.Profile, p.Name)
-	}
-	var todo []Svc
-	if len(names) == 0 {
-		todo = p.snapshotSvcs()
-	}
-	for _, n := range names {
-		found := false
-		for _, s := range p.snapshotSvcs() {
-			if s.Name == n {
-				todo, found = append(todo, s), true
+	// plan reads the lease and checks that every service to reset is running with all its ports known.
+	plan := func() (*Lease, []Svc, error) {
+		l, err := a.Find(id)
+		if err != nil {
+			return nil, nil, err
+		}
+		if l == nil {
+			return nil, nil, errNoLease
+		}
+		if l.Legacy {
+			return nil, nil, fmt.Errorf("lease %s was made by an older version: down and up", id)
+		}
+		if l.Profile != p.Name {
+			return nil, nil, fmt.Errorf("lease %s is of profile %q, not %q (--profile says which file; run reset in the repository that made the lease)", id, l.Profile, p.Name)
+		}
+		var todo []Svc
+		if len(names) == 0 {
+			todo = p.snapshotSvcs()
+		}
+		for _, n := range names {
+			found := false
+			for _, s := range p.snapshotSvcs() {
+				if s.Name == n {
+					todo, found = append(todo, s), true
+				}
+			}
+			if !found {
+				return nil, nil, fmt.Errorf("service %q has no golden image in this profile: only a service with a golden image can be reset (postgres, mysql, and generic services with snapshot)", n)
 			}
 		}
-		if !found {
-			return nil, fmt.Errorf("service %q has no golden image in this profile: only a service with a golden image can be reset (postgres, mysql, and generic services with snapshot)", n)
+		if len(todo) == 0 {
+			return nil, nil, fmt.Errorf("the profile has no service with a golden image")
 		}
+		for i, s := range todo {
+			st := l.Svc[s.Name]
+			ok := st != nil && st.State == "running"
+			for _, cp := range s.cports() {
+				ok = ok && st.Ports[cp.Port] > 0
+			}
+			if !ok {
+				return nil, nil, fmt.Errorf("service %s of lease %s is not running with every port published, so its host ports are not known: down and up", s.Name, id)
+			}
+			if todo[i], err = a.imageExec(s); err != nil {
+				return nil, nil, err
+			}
+			todo[i].pin = st.Ports
+		}
+		return l, todo, nil
 	}
-	if len(todo) == 0 {
-		return nil, fmt.Errorf("the profile has no service with a golden image")
-	}
-	for i, s := range todo {
-		st := l.Svc[s.Name]
-		if st == nil || st.State != "running" || len(st.Ports) == 0 {
-			return nil, fmt.Errorf("service %s of lease %s is not running, so its host ports are not known: down and up", s.Name, id)
-		}
-		if todo[i], err = a.imageExec(s); err != nil {
-			return nil, err
-		}
-		todo[i].pin = st.Ports
+	if _, _, err := plan(); err != nil { // fail early, before a golden build
+		return nil, err
 	}
 	golden, err := a.EnsureGolden(p, repo)
 	if err != nil {
@@ -428,6 +450,20 @@ func (a *App) Reset(p Profile, repo, id string, names []string) ([]string, error
 		return nil, err
 	}
 	extra := a.volumeSets(p, golden)
+	lk, err := LockFile(a.State+"/admit.lock", 2*time.Minute, a.Stop)
+	if err != nil {
+		return nil, err
+	}
+	locked := true
+	defer func() {
+		if locked {
+			lk.Unlock()
+		}
+	}()
+	l, todo, err := plan() // the golden build may have taken minutes: the lease may be gone, or its services too
+	if err != nil {
+		return nil, err
+	}
 	hp := map[string]map[int]int{}
 	var done []string
 	for _, s := range todo {
@@ -435,15 +471,18 @@ func (a *App) Reset(p Profile, repo, id string, names []string) ([]string, error
 			vCreated + "=" + strconv.FormatInt(l.Created.Unix(), 10), vExpires + "=" + strconv.FormatInt(l.Expires.Unix(), 10),
 			vOwner + "=" + strconv.Itoa(l.OwnerPID), vPorts + "=" + joinInts(l.Ports)}
 		name := svcContainer(id, s.Name)
-		if _, err := a.D.Run(120*time.Second, "rm", "-f", "-v", name); err != nil {
+		d := a.cleanup() // an interrupt between the removal and the start would leave the lease with a container missing
+		if _, err := d.Run(120*time.Second, "rm", "-f", "-v", name); err != nil {
 			return done, wrapErr(err, "service %s", s.Name)
 		}
-		if _, err := a.D.Run(120*time.Second, runArgs(s, name, golden[s.Name], owners[s.Name], labels, extra[s.Name])...); err != nil {
-			return done, wrapErr(err, "service %s (its container is gone; host ports %v may have been taken meanwhile: down and up)", s.Name, s.pin)
+		if _, err := d.Run(120*time.Second, runArgs(s, name, golden[s.Name], owners[s.Name], labels, extra[s.Name])...); err != nil {
+			return done, wrapErr(err, "service %s (its container is gone; its host ports %v may have been taken meanwhile: down and up)", s.Name, s.pin)
 		}
 		hp[s.Name] = s.pin
 		done = append(done, s.Name)
 	}
+	lk.Unlock()
+	locked = false
 	err = a.waitAll(todo, func(s Svc) string { return svcContainer(id, s.Name) }, hp, func(s Svc) time.Duration { return time.Duration(s.ReadyTimeout) * time.Second })
 	return done, err
 }

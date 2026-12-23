@@ -24,7 +24,7 @@ All commands except `check`, `version` and `help` need a reachable daemon. `--pr
 | `estol up [--ttl D] [--wait D] [--json]` | lease with no command. Prints `export NAME='value'` lines (or JSON). It has no owner PID, so it lives until `down` or its TTL (default 2h) has passed and a later `up`, `run` or `gc` removes it |
 | `estol down ID... \| --all` | remove leases. `--all` removes every lease on the daemon, also those of other runs |
 | `estol ls` | leases, host ports, age, time to expiry, owner PID, state; and the lease limit |
-| `estol gc [--keep-golden N]` | remove expired, orphaned and half-made leases and expired build containers; remove golden image sets beyond the newest N (default 5) per profile, never one built in the last 24 h |
+| `estol gc [--keep-golden N]` | remove expired, orphaned and half-made leases, expired build containers and the build volumes of crashed generic snapshot builds; remove golden image sets beyond the newest N (default 5) per profile, never one built in the last 24 h |
 | `estol golden` | build, or find, the golden images of the profile (`run` does it for you) |
 | `estol reset [flags] ID [SERVICE...]` | put the services of a lease that have a golden image (Postgres, MySQL, generic with `snapshot`) back to it: same host ports, labels and expiry. Changed `key_paths` files are loaded first. Flags go before the id |
 | `estol doctor` | docker version and VM size, lease limit, and whether the profile's images are present |
@@ -37,7 +37,7 @@ All commands except `check`, `version` and `help` need a reachable daemon. `--pr
 
 ## Exit codes
 
-`run` exits with the command's own code. Other codes: **125** estol itself failed (bad profile, no capacity, daemon unreachable, missing image, and so on); **127** the command could not be started; **128+n** the command was killed by signal n, or estol was interrupted before the command started; **2** usage error (no command, unknown command or flag, bad `--ttl`); **1** from `down` when a lease does not exist or cannot be removed. A second signal during `up` or `golden` exits 130. A test command may itself exit 125, so read the `estol:` lines on stderr. If a lease is lost while the command runs and the command fails, estol prints `LEASE <id> LOST` and keeps the command's code.
+`run` exits with the command's own code. Other codes: **125** estol itself failed (bad profile, no capacity, daemon unreachable, missing image, and so on); **127** the command could not be started; **128+n** the command was killed by signal n, or estol was interrupted before the command started; **2** usage error (no command, unknown command or flag, bad `--ttl`); **1** from `down` or `reset` when a lease does not exist or cannot be removed or reset. A second signal during `up`, `golden` or `reset` exits 130. A test command may itself exit 125, so read the `estol:` lines on stderr. If a lease is lost while the command runs and the command fails, estol prints `LEASE <id> LOST` and keeps the command's code.
 
 ## Which docker daemon
 
@@ -102,13 +102,13 @@ JSON
 - **Services.** Postgres 16 and MySQL 8.4 images were tested. MariaDB, MySQL 8.0 and 9, and Postgres 18 were not. Generic services start empty unless the profile gives `snapshot` (tested with MongoDB 7, Elasticsearch 8.17 and Redis).
 - **Platforms.** macOS with colima is the setup it was developed and measured on; Linux was checked once in CI (see [Requirements and platforms](#requirements-and-platforms)). A daemon on another machine does not work. The loopback check applies to `--host`, the variables, the config file and `DOCKER_HOST`; the endpoint of a docker context is not checked, so a context that points at a remote daemon would make leases there, where their ports are not reachable from your machine.
 - **Image licences are yours.** estol pulls and ships no image. The MySQL image is GPL-2. Redis 7.4 and later is under RSALv2 or SSPL (Redis 8 adds AGPLv3 as a third option), and `redis:7-alpine` may be such a version.
-- Golden images are rebuilt when the base image id changes. A build container left by a crashed build expires after 45 min and is removed by the next `gc`, `up` or `run`.
+- Golden images are rebuilt when the base image id changes. A build container left by a crashed build expires after 45 min and is removed by the next `gc`, `up` or `run`; the named volume of a crashed generic snapshot build is removed by the next `gc` once it has expired.
 
 ## Names you will see in docker
 
 estol was called `agentbed` until 2026-12-23. What is stored under the old name keeps it on purpose, so that leases and images made by older binaries stay visible and nothing is orphaned:
 
-- containers `agentbed-<id>-<service>` (builds: `agentbed-build-<key>-<service>`); images `agentbed-golden/<profile>/<service>:<key>`;
+- containers `agentbed-<id>-<service>` (builds: `agentbed-build-<key>-<service>`, and for a generic snapshot service its data copy `agentbed-build-<key>-<service>-copy`, and a volume with the build's name); images `agentbed-golden/<profile>/<service>:<key>`;
 - labels `agentbed.*` (leases carry `agentbed.v2.*`; golden images carry `agentbed.golden`, `agentbed.role=golden`);
 - the state directory `~/.local/state/agentbed` (`$XDG_STATE_HOME/agentbed`; lock files only; `ESTOL_STATE` moves it) and the colima profile `agentbed` with the socket `~/.colima/agentbed/docker.sock`;
 - fallbacks that are still read: `AGENTBED_*` variables after `ESTOL_*`, `.agentbed.json` after `.estol.json`, `~/.config/agentbed/` after `~/.config/estol/`.

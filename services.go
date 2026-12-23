@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"net"
+	"path"
 	"regexp"
 	"sort"
 	"strconv"
@@ -357,8 +358,8 @@ func (s Svc) validate() error {
 	if s.Snapshot == "" {
 		return nil
 	}
-	if !pathRe.MatchString(s.Snapshot) || s.Snapshot == "/" {
-		return w("snapshot %q must be an absolute path to the data directory and match %s", s.Snapshot, pathRe)
+	if !pathRe.MatchString(s.Snapshot) || s.Snapshot == "/" || path.Clean(s.Snapshot) != s.Snapshot {
+		return w("snapshot %q must be an absolute path to the data directory, not /, written as path.Clean writes it (no trailing slash, no . or ..), and match %s", s.Snapshot, pathRe)
 	}
 	for _, t := range s.Tmpfs {
 		if strings.TrimRight(t, "/") == strings.TrimRight(s.Snapshot, "/") || strings.HasPrefix(t, s.Snapshot+"/") || strings.HasPrefix(t, s.Snapshot+":") {

@@ -169,6 +169,7 @@ Do not edit .estol.json unless the task is about the profile.
 | `estol check` | Read the profile and show what a run would get. Needs no Docker |
 | `estol ls` | Show the running leases and the limit |
 | `estol up` / `estol down ID` | Start a lease and keep it / remove it |
+| `estol reset ID` | Put a lease's databases back to the golden image, on the same ports |
 | `estol gc` | Remove dead leases and old golden images |
 | `estol doctor` | Check Docker, the lease limit and missing images |
 

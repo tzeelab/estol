@@ -789,6 +789,8 @@ func TestDockerGenericSnapshotSeedAndReset(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(repo, "fixtures", "v.txt"), []byte(v), 0o644); err != nil {
 			t.Fatal(err)
 		}
+		// a new golden key every run: the seed and the copy must run, not be skipped by a cache hit from the last run
+		os.WriteFile(filepath.Join(repo, "fixtures", "nonce"), []byte(fmt.Sprint(time.Now().UnixNano())), 0o644)
 	}
 	setFixture("one")
 	r, err := a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: time.Hour})
@@ -856,7 +858,7 @@ func TestDockerGenericSnapshotOfAnEmptyDirectory(t *testing.T) {
 	}
 	p, repo := repoWith(t, `{"name":"selftest","services":{
 		"kv":{"kind":"generic","image":"redis:7-alpine","ports":{"main":6379},"snapshot":"/srv/nothing"}}}`)
-	if _, err := a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: time.Hour}); err == nil || !strings.Contains(err.Error(), "is empty after the service ran") {
+	if _, err := a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: time.Hour}); err == nil || !strings.Contains(err.Error(), "holds no file after the service ran") {
 		t.Fatalf("want the empty-directory error: %v", err)
 	}
 	if n := len(mine(a)); n != 0 {
@@ -864,9 +866,9 @@ func TestDockerGenericSnapshotOfAnEmptyDirectory(t *testing.T) {
 	}
 }
 
-// A generic snapshot build keeps its data on a named volume. One that a crashed build left is removed once it has expired;
+// A generic snapshot build keeps its data on a named volume. One that a crashed build left is removed by gc once it has expired;
 // one that is still within its time is left alone.
-func TestDockerReapRemovesExpiredBuildVolumes(t *testing.T) {
+func TestDockerGCRemovesExpiredBuildVolumes(t *testing.T) {
 	a := testApp(t, 1)
 	old, fresh := fmt.Sprintf("agentbed-build-test-old-%d", os.Getpid()), fmt.Sprintf("agentbed-build-test-new-%d", os.Getpid())
 	t.Cleanup(func() { a.D.Run(30*time.Second, "volume", "rm", "-f", old, fresh) })
@@ -875,9 +877,7 @@ func TestDockerReapRemovesExpiredBuildVolumes(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := a.Reap(time.Now()); err != nil {
-		t.Fatal(err)
-	}
+	a.ReapBuildVolumes(time.Now())
 	if _, err := a.D.Run(30*time.Second, "volume", "inspect", old); err == nil {
 		t.Error("the expired build volume must be removed")
 	}
