@@ -93,7 +93,7 @@ Postgres: `database` is created by the image, each of `databases` with `CREATE D
 
 MySQL accounts: `root` always has the profile's `password` and may connect from any host (the official image's `root@%`). A `user` other than `root` is created with `ALL PRIVILEGES` on `database` and on each of `databases`. Databases are created at build with `CREATE DATABASE IF NOT EXISTS`. Init files run through the `mysql` client over TCP as root, in `database`, with `utf8mb4`, and stop at the first error. A MySQL service counts as ready when a TCP login runs `SELECT 1`: the image's temporary server during the first start has no TCP and no password, so it never passes that.
 
-Every path an image declares as `VOLUME` gets a tmpfs unless the profile or the engine already mounts one there, so no lease creates an anonymous volume. Containers are also removed with `rm -f -v`. The tmpfs of a data directory is the service's `memory` minus 192 MiB (at least 128 MiB).
+Every path an image declares as `VOLUME` gets a tmpfs unless the profile or the engine already mounts one there, so no lease creates an anonymous volume. Containers are also removed with `rm -f -v`. The tmpfs of a data directory is the service's `memory` minus 192 MiB (at least 128 MiB). It counts against the container's memory limit together with what the service itself uses, so a generic service that loads much data may need a higher `memory` (MongoDB: see "Loading data into a lease" below).
 
 `estol gc` keeps the newest 5 sets per profile (`--keep-golden N`) and removes older sets once they are over a day old, and dangling golden images over a day old. Images of the earlier single-image scheme (`agentbed-golden/<profile>:<key>`) are removed once a day old, whatever their number. Nothing prunes automatically.
 
@@ -144,11 +144,37 @@ Comparisons with a shared compose file and a template database on real test runs
 | Kafka (KRaft, one broker) | `apache/kafka:3.9.0` | 3.26 s [2.13..3.27] | 271 MiB (heap capped at 400 MB) | port `0` and `{self_main_port}`: `examples/kafka.json`. `TestDockerKafkaAdvertisesItsPublishedPort` creates a topic on each of two leases through the published address with a client that sees only `127.0.0.1:port`; neither lease sees the other's topic |
 | RabbitMQ | `rabbitmq:alpine` | 2.24 s [2.24..2.24] | 117 MiB | ready is the port only; `rabbitmqctl` calls right after it worked |
 | MongoDB 7 | `mongo:7` | 0.75 s [0.73..0.75] | 372 MiB | `--wiredTigerCacheSizeGB 0.25`; ready is the port only |
-| Elasticsearch 8.17 | `docker.elastic.co/elasticsearch/elasticsearch:8.17.0` | 6.03 s [6.02..6.62] | 682 MiB (heap 256 to 512 MB) | single node, security off; `ready_cmd` checks the cluster health |
+| Elasticsearch 8.17 | `docker.elastic.co/elasticsearch/elasticsearch:8.17.0` | 6.03 s [6.02..6.62] (2026-12-21) | 682 MiB (heap 256 to 512 MB) | single node, security off; `ready_cmd` checks the cluster health; 7.23 s [6.66..7.71] two days later, see the next section |
 
 RabbitMQ, MongoDB and Elasticsearch were each run as two leases at once with a marker written in each (a vhost, a document, an index); each lease saw only its own. All four start empty: what a test needs in them, it creates.
 
 An early version of these profiles gave RabbitMQ and MongoDB a `ready_cmd` (`rabbitmq-diagnostics`, `mongosh`) that `docker exec` ran every 50 ms. RabbitMQ then exited with code 1 during boot and MongoDB was OOM-killed at a 512 MiB limit. A RabbitMQ started by hand without a probe at the same limit ran, so the probe is the likely cause. Several things changed together afterwards (no `ready_cmd`, MongoDB at 1 GiB with a 0.25 GB cache, a slower probe), so which one mattered was not isolated. The probe now backs off as described above.
+
+### Plain docker against estol, for services that start empty
+
+`bench/services_baseline.sh 5`: `estol up` against `docker run` of the same image, memory limit, process limit, environment, command and published port, one container at a time, n=5 and a warm-up, the arms interleaved, the same ready check and the same polling schedule in every arm (MongoDB: the port accepts and stays open for 200 ms, as estol checks it; Elasticsearch: `curl _cluster/health` inside the container). Same VM as above. "Same tmpfs" gives the image's `VOLUME` paths the tmpfs that estol gives them.
+
+| | `estol up` | `docker run`, image defaults | `docker run`, same tmpfs |
+|---|---|---|---|
+| MongoDB 7 | 0.75 s [0.70..0.77] | 0.67 s [0.65..0.72] | 0.66 s [0.59..0.67] |
+| Elasticsearch 8.17 | 7.23 s [6.66..7.71] | 6.95 s [6.34..7.56] | 6.86 s [6.37..7.45] |
+
+For a service that starts empty, `estol up` is not faster than `docker run`. Against `docker run` with image defaults, the medians are 0.08 s slower for MongoDB and 0.28 s for Elasticsearch, and the ranges overlap in both; against the same-tmpfs arm the gap is 0.09 s and 0.37 s. Redis is the same case (0.25 s against 0.13 s, in "Against a fresh container per run"). What estol gives these services is a lease of its own (a free port, labels, a time limit, removal), not speed. The Elasticsearch figure of the section above, 6.03 s, was measured two days earlier on the same VM. Elasticsearch `estol up` took 6.23 s to 7.23 s in runs of 2026-12-23 alone, so the spread of about 1 s was not looked into; quote none of these without its date.
+
+### Loading data into a lease
+
+The generic services above start empty. `bench/services_seed.sh 3` (n=3 and a warm-up, one container at a time) loads data into a lease and compares the cost with a container that starts with that data. The data sizes are chosen in the script and are not those of a real test suite. MongoDB: 20 collections of 20000 documents with 3 indexes each (`SCALE=1`), loaded with `mongosh` inside the container; `SCALE=5` is 100000 documents per collection. Elasticsearch: 5 indexes, each with a mapping and 5000 documents (`SCALE=1`), loaded with `_bulk` from the host; `SCALE=5` is 25000 per index. The 2000000-document row is `SCALE=5 MONGO_MEM_MIB=2048 SVCS=mongo bench/services_seed.sh 3`. "Restore" is an emulation made by the script, not an estol feature and not a lease: the seeded data directory is copied into an image once, and a plain `docker run` container whose tmpfs data directory is filled from that image with `cp -a /golden/. DIR/` (the scheme the golden images of Postgres and MySQL use) is timed until it is ready and until a query returns the seeded count of one collection or index. The empty lease and the load go through `estol up`, the restore through `docker run`, so "saved" (up and load, minus restore with data) includes the gap of the previous section: taken out, the savings are about 0.1 s (MongoDB) and 0.3 s (Elasticsearch) smaller. The one-off build of that image took 6.0 s (MongoDB, `SCALE=1`), 17.8 s (MongoDB, `SCALE=5`) and 12.2 to 12.5 s (Elasticsearch).
+
+| data | empty lease up | load | up and load | restore, ready | restore, with data | saved, computed from the medians |
+|---|---|---|---|---|---|---|
+| MongoDB, 400000 documents (51 + 18 MiB data and indexes) | 0.73 s [0.73..0.80] | 2.17 s [2.14..2.18] | 2.90 s | 0.90 s [0.87..0.95] | 1.18 s [1.14..1.24] | 1.7 s (59%) |
+| MongoDB, 2000000 documents (255 + 91 MiB), `memory: 2g` | 0.78 s [0.76..0.83] | 9.54 s [9.45..9.80] | 10.32 s | 0.86 s [0.77..0.97] | 1.14 s [1.04..1.25] | 9.2 s (89%) |
+| Elasticsearch, 25000 documents (2.0 MiB) | 6.72 s [6.58..7.16] | 1.76 s [1.54..1.85] | 8.48 s | 6.50 s [6.49..7.08] | 6.70 s [6.65..7.32] | 1.8 s (21%) |
+| Elasticsearch, 125000 documents (8.4 MiB) | 6.23 s [6.05..6.64] | 2.80 s [2.56..2.84] | 9.03 s | 6.42 s [6.41..6.43] | 6.57 s [6.57..6.60] | 2.5 s (27%) |
+
+"With data" includes one query; on an empty MongoDB lease that query (`mongosh` in the container) took 0.24 s [0.23..0.26] in the 400000-document run and 0.22 s [0.21..0.23] in the 2000000-document run. The memory of the container 5 s after the load was 483 MiB (MongoDB, 400000 documents), 859 MiB (MongoDB, 2000000), 707 MiB and 749 MiB (Elasticsearch); after the restore it was 407, 537, 684 and 692 MiB. Elasticsearch started in 6.2 to 6.7 s in these runs, with or without data, so a snapshot saves little there: the load, 2 to 3 s, and not the JVM start. MongoDB starts in under a second, so the load is most of the cost and the saving grows with the data.
+
+With `memory: 1g` (the value of the MongoDB profile above; the default of a generic service is 256m) the MongoDB lease was OOM-killed (`OOMKilled=true`, exit 137, reproduced by hand) while loading the 2000000 documents. The data directory is a tmpfs and counts against the limit with the memory of mongod; the peak was not measured, so how much came from the tmpfs and how much from mongod and `mongosh` was not separated. The MongoDB `SCALE=5` run at 1 GiB is not in the table; the 2000000-document row was measured with `memory: 2g`.
 
 ## Limits
 
