@@ -259,6 +259,14 @@ func (a *App) buildGolden(p Profile, repo, key string, tags map[string]string) e
 		if err != nil {
 			return err
 		}
+		// a migrate command that runs docker (a client tool in a throwaway container) must reach the daemon estol uses,
+		// also when that comes from --host, --context or the config file and not from the environment
+		switch {
+		case a.D.Host != "":
+			env["DOCKER_HOST"] = a.D.Host
+		case a.D.Context != "":
+			env["DOCKER_CONTEXT"] = a.D.Context
+		}
 		for _, c := range p.Migrate {
 			a.logf("running migrate command from the profile, in %s: %s", repo, strings.Join(c, " "))
 			if err := runHost(c, repo, env, a.Log, a.Stop); err != nil {
