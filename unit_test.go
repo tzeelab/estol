@@ -1086,3 +1086,24 @@ func TestUntrustedProfile(t *testing.T) {
 		t.Fatalf("the same file named with --profile loads: %+v %v", pr, err)
 	}
 }
+
+// A golden key decides whether a built image is reused. It must not change when estol gains a field: every existing
+// profile would rebuild its images, once, for nothing. These values were taken from v0.1.0.
+func TestGoldenKeyDoesNotChangeForExistingProfiles(t *testing.T) {
+	d := t.TempDir()
+	write(t, d, "migrations/001.sql", "create table a();")
+	write(t, d, "db/init.sql", "create table b();")
+	for _, c := range []struct{ profile, want string }{
+		{`{"name":"k","key_paths":["migrations"]}`, "4cdf21c2ae36f2d8940db174021fa60f6c9666b5734822a8d66e35c8cee47fdf"},
+		{`{"name":"k","key_paths":["migrations"],"services":{"pg":{"kind":"postgres","init_sql_files":["db/init.sql"],"databases":["x"]},"db":{"kind":"mysql"},"cache":{"kind":"redis"},"mc":{"kind":"generic","image":"memcached:alpine","ports":{"main":11211}}},"env":{"A":"{pg_url}"}}`, "11201b789d34964474d6e1b9d181f3e39ed76d700550711fe09dac734379da5b"},
+	} {
+		p := loadJSON(t, d, c.profile)
+		got, err := GoldenKey(p, d, map[string]string{"pg": "sha256:img", "db": "sha256:img2"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != c.want {
+			t.Errorf("golden key of %s changed:\n got %s\nwant %s", c.profile, got, c.want)
+		}
+	}
+}
