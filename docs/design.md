@@ -1,6 +1,6 @@
 # estol: design
 
-estol gives each AI agent or test run its own isolated docker containers (Postgres, MySQL, Redis, any image) on free `127.0.0.1` ports, so many runs can use one machine at once and nothing is left behind when a run dies. The commands and flags are in the [README](../README.md), the profile fields in [services.md](services.md), the measurements in [benchmarks.md](benchmarks.md).
+estol gives each AI agent or test run its own isolated docker containers (Postgres, MySQL, Redis, any image) on free `127.0.0.1` ports, so many runs can use one machine at once and nothing is left behind when a run dies. The commands and flags are in [usage.md](usage.md), the profile fields in [profile.md](profile.md) and [services.md](services.md), the measurements in [benchmarks.md](benchmarks.md).
 
 The tool was called `agentbed` until 2026-12-23. Stored names keep the old name on purpose, because a label cannot be changed on a running container or in an image: docker labels `agentbed.*`, the image repository `agentbed-golden/`, container names `agentbed-<id>-<service>`, the colima profile `agentbed`, the state directory. Settings are read from `ESTOL_*` first and from `AGENTBED_*` second, and the profile file `.agentbed.json` is still found when there is no `.estol.json`.
 

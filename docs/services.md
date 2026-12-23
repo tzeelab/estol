@@ -1,6 +1,6 @@
 # estol: services
 
-A lease is a set of **services**. Kinds: `postgres`, `mysql`, `redis`, `generic`. This page is the reference for the profile fields, the placeholders, the golden images, the labels and the limits. The big picture is in [design.md](design.md), the commands in the [README](../README.md), the measurements of whole test runs in [benchmarks.md](benchmarks.md).
+A lease is a set of **services**. Kinds: `postgres`, `mysql`, `redis`, `generic`. This page is the reference for the profile fields, the placeholders, the golden images, the labels and the limits. The big picture is in [design.md](design.md), a plain list of the profile fields in [profile.md](profile.md), the commands in [usage.md](usage.md), the measurements of whole test runs in [benchmarks.md](benchmarks.md).
 
 The profile file is `.estol.json`; `.agentbed.json` is still found when there is no `.estol.json` (the tool was called `agentbed` until 2026-12-23, and docker labels, image names and container names keep that name: `agentbed.*`, `agentbed-golden/`, `agentbed-<id>-<service>`). Paths in a profile (`init_sql_files`, `key_paths`) are relative to the repository directory: the directory that holds the profile when it is found by the upward search, the git root of the current directory when `--profile FILE` is used. They may not be absolute or leave that directory.
 

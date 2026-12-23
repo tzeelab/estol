@@ -24,7 +24,7 @@ They were developed on macOS with a dedicated colima VM. The "docker" workflow r
 
 Names: the docker labels (`agentbed.*`), the image repository (`agentbed-golden/`), the container prefix (`agentbed-`), the
 colima profile and the state directory keep the tool's first name on purpose, because older leases and images are found by
-them. See "Names you will see in docker" in the README before renaming any of them.
+them. See "Names you will see in docker" in `docs/usage.md` before renaming any of them.
 
 ## The project page
 

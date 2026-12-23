@@ -1,0 +1,67 @@
+# estol: writing a profile
+
+This page lists every field of `.estol.json` and every placeholder. For a first profile, start with the [README](../README.md#use-it-in-your-project). How each kind of service is built and started is in [services.md](services.md).
+
+A profile is a JSON file. `estol` looks for `.estol.json` (else `.agentbed.json`) from the current directory up to the git root (outside git: the current directory only), or you pass `--profile FILE`. Paths inside a found profile are relative to the directory that holds it. With `--profile FILE` they are relative to the git root of the current directory (or the current directory outside git). Unknown fields are an error, and a world-writable profile is refused. Run `estol check` after every edit.
+
+## Top-level fields
+
+
+| field | type | default | required |
+|---|---|---|---|
+| `name` | string: lowercase letters and digits, single `_` or `-` between them, at most 40 | none | yes |
+| `services` | object: service name to service (below). Names: a lowercase letter, then up to 11 lowercase letters or digits. At most 8 services | Postgres `pg` and Redis `redis` | no |
+| `migrate` | list of commands, each a list of strings (no shell) | none | no; needs `key_paths` and a Postgres or MySQL service |
+| `key_paths` | list of files or directories inside the repo (relative, no `..`) | none | yes if `migrate` is set |
+| `env` | object: variable name to a value with `{placeholders}` | none | no |
+| `ports` | integer 0 to 8: free host ports kept for your own servers (`{port0}` ...) | 0 | no |
+| `pg_image`, `pg_user`, `pg_password`, `pg_database`, `databases`, `init_sql_files`, `pg_args`, `pg_memory` | the older form of one Postgres service `pg` (see below): string, string, string, string, list, list, list, string | as for a Postgres service | no; not together with `services` |
+| `redis_image`, `redis_memory` | the older form of the service `redis`: strings; `redis_image` `"none"` means no Redis | as for Redis | no; not together with `services` |
+
+## Service fields
+
+A field that does not apply to the kind is an error.
+
+| field | kinds | type and default |
+|---|---|---|
+| `kind` | all | `postgres`, `mysql`, `redis` or `generic`. Required |
+| `image` | all | `postgres:16-alpine`, `mysql:8.4`, `redis:7-alpine`. Required for `generic` |
+| `memory` | all | like `512m` or `1g`. Default 768m, 512m, 128m, 256m (generic) |
+| `user`, `password` | postgres, mysql | `[A-Za-z0-9_.-]{1,60}`. Default `admin`/`admin` (Postgres), `root`/`root` (MySQL) |
+| `database` | postgres, mysql | same characters. Default `test-db` (Postgres), `test` (MySQL) |
+| `databases` | postgres, mysql | list of more databases, created before the migrations |
+| `init_sql_files` | postgres, mysql | list of SQL files (relative to the repo), run in `database` after that and before `migrate` |
+| `args` | postgres, mysql | server arguments. Replaces all the defaults below |
+| `ports` | generic | object: port name to container port, 1 to 4 entries. Port `0`: estol picks a free port and the container listens on it. Required |
+| `env` | generic | object: container environment |
+| `command` | generic | list: arguments for the image's entrypoint |
+| `tmpfs` | generic | list of absolute paths kept in memory (paths the image declares as `VOLUME` always are) |
+| `ready_port` | generic | name from `ports`. Default: the only or lowest port. Needed with several ports unless `ready_cmd` is set |
+| `ready_cmd` | generic | command run in the container; ready when it exits 0 |
+| `ready_timeout` | generic | seconds, 1 to 600. Default 60 |
+
+Redis takes only `image` and `memory` (it starts with no persistence and `/data` on tmpfs). For MySQL a user other than `root` is created with all rights on `database` and `databases`; the `root` password is the profile's `password` (default `root`). Defaults of `args`: Postgres `fsync=off`, `synchronous_commit=off`, `full_page_writes=off`, `max_connections=200`, `max_wal_size=256MB`, `shared_buffers=32MB`, `listen_addresses=*`; MySQL no binary log, no performance schema, a 32 MiB buffer pool, doublewrite off, `innodb_flush_log_at_trx_commit=0`, 200 connections.
+
+## Placeholders
+
+Use these in the profile's `env`. `{lease}` is the lease id.
+
+- `{port0}` to `{port7}`, as many as `ports` says.
+- Every service: `{NAME_host}` (always `127.0.0.1`), `{NAME_port}`, `{NAME_addr}` (`127.0.0.1:PORT`). With several ports, "port" is the lowest container port.
+- Postgres and MySQL also: `{NAME_user}`, `{NAME_password}`, `{NAME_database}`, `{NAME_dsn}`, `{NAME_url}`. For Postgres, `dsn` and `url` are `postgres://user:password@127.0.0.1:PORT/database?sslmode=disable`. For MySQL, `dsn` is the Go form `user:password@tcp(127.0.0.1:PORT)/database` and `url` is `mysql://...`.
+- Generic services also: `{NAME_PORTNAME_port}` and `{NAME_PORTNAME_addr}` for each entry of `ports`.
+- Inside a generic service's own `env`, `command` and `ready_cmd`: `{self_host}` and `{self_PORTNAME_port}`. Use them with a port declared as `0` for software that must know its published address (see `kafka.json`).
+
+Each `{name}` in an `env` value is replaced once. There is no nesting, no shell and no `$VAR`. An unknown name is an error when the profile loads. `migrate` commands get the same `env` table against the build container, where `{lease}` is `build`, the Postgres and MySQL values are set, and the other services and all `{portN}` are empty. A `migrate` command is an argument list run on the host in the repo directory, with your environment plus that table, once per golden build, with a 15 minute limit. estol prints each one before it runs it. `key_paths` (and the `init_sql_files`) decide when a golden image is rebuilt: list every file the migrations read.
+
+## The older form
+
+Without `services`, the fields listed in the table (`pg_*`, `databases`, `init_sql_files`, `redis_*`) describe the services `pg` (Postgres) and `redis`. They cannot be mixed with `services`. A profile with only a `name` therefore means Postgres 16 plus Redis 7 with the defaults above.
+
+## Examples in `examples/`
+
+- `quickstart/`: Postgres with a `schema.sql`, plus Redis. Used in the [quickstart](../README.md#quickstart).
+- `postgres-redis.json`: the older `pg_*` form (one Postgres, one Redis) with two reserved ports. It needs only the `postgres:16-alpine` and `redis:7-alpine` images.
+- `migrations.json`: a template for a service whose schema comes from migration files in a `migrations/` directory, applied on the host by the [`migrate`](https://github.com/golang-migrate/migrate) CLI (which must be installed). `estol check` accepts it; the migrate step itself was not run here.
+- `generic-stack.json`: MySQL, Redis and memcached; it needs only the `mysql:8.4`, `redis:7-alpine` and `memcached:alpine` images. A Docker test runs MySQL, Postgres and a generic memcached service together; the file itself was not run as it is.
+- `kafka.json`: one Kafka 3.9 node as a generic service on a port estol picks. It starts empty. A Kafka lease like this one came up in 3.26 s median [2.13..3.27] (n=3) on the tested setup.
