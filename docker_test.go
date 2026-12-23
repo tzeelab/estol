@@ -3,11 +3,13 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -755,5 +757,109 @@ func TestDockerOtherServicesAsGeneric(t *testing.T) {
 				t.Logf("%s lease %s on %s: memory %s, host probe %v", c.name, r.ID, r.Services["svc"].Addr, st, tcpProbe(r.Services["svc"].Addr))
 			}
 		})
+	}
+}
+
+// kvGet reads a key of the Redis in a lease container.
+func kvGet(t *testing.T, a *App, container, key string) string {
+	t.Helper()
+	out, err := a.D.Run(30*time.Second, "exec", container, "redis-cli", "get", key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// A generic service with a snapshot, seeded by a migrate command from a fixture file: Redis with its data in /data. The
+// service is not Postgres or MySQL, so this covers the copy step, the owner read from the data directory, the image's
+// own entrypoint run by the lease, reset on the same ports, and a changed fixture being loaded by reset.
+func TestDockerGenericSnapshotSeedAndReset(t *testing.T) {
+	a := testApp(t, 2)
+	if !a.D.ImageExists("redis:7-alpine") {
+		t.Skip("redis:7-alpine is not present: " + a.D.PullHint("redis:7-alpine"))
+	}
+	seed := `perl -MIO::Socket::INET -e '$s=IO::Socket::INET->new("127.0.0.1:$ENV{KV_PORT}") or die "connect"; print $s "SET k $ARGV[0]\r\nSAVE\r\n"; $x=<$s>; $y=<$s>; die "reply $x $y" unless $y=~/^\+OK/' "$(cat fixtures/v.txt)"`
+	sb, _ := json.Marshal(seed)
+	p, repo := repoWith(t, `{"name":"selftest","services":{
+		"kv":{"kind":"generic","image":"redis:7-alpine","ports":{"main":6379},"snapshot":"/data","command":["redis-server","--appendonly","no"]},
+		"cache":{"kind":"redis"}},
+		"migrate":[["sh","-c",`+string(sb)+`]],"key_paths":["fixtures"],"env":{"KV_PORT":"{kv_port}"}}`)
+	setFixture := func(v string) {
+		os.MkdirAll(filepath.Join(repo, "fixtures"), 0o755)
+		if err := os.WriteFile(filepath.Join(repo, "fixtures", "v.txt"), []byte(v), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setFixture("one")
+	r, err := a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	kv := "agentbed-" + r.ID + "-kv"
+	if got := kvGet(t, a, kv, "k"); got != "one" {
+		t.Fatalf("the seeded value is in the lease: %q", got)
+	}
+	tags, _ := a.EnsureGolden(p, repo)
+	if _, err := a.D.Run(30*time.Second, "volume", "inspect", "agentbed-build-"+tags["kv"][strings.LastIndex(tags["kv"], ":")+1:]+"-kv"); err == nil {
+		t.Error("the build volume must be removed after the build")
+	}
+	port := r.Env["ESTOL_KV_PORT"]
+	oldID, _ := a.D.Run(15*time.Second, "inspect", "-f", "{{.Id}}", kv)
+
+	// the test changes its data; reset puts the golden data back, on the same host port, in the same lease
+	if _, err := a.D.Run(30*time.Second, "exec", kv, "redis-cli", "set", "k", "changed"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Reset(p, repo, r.ID, []string{"cache"}); err == nil || !strings.Contains(err.Error(), "no golden image") {
+		t.Errorf("a service without a golden image cannot be reset: %v", err)
+	}
+	done, err := a.Reset(p, repo, r.ID, nil)
+	if err != nil || len(done) != 1 || done[0] != "kv" {
+		t.Fatalf("reset: %v %v", done, err)
+	}
+	if got := kvGet(t, a, kv, "k"); got != "one" {
+		t.Errorf("reset must bring back the golden data: %q", got)
+	}
+	if id, _ := a.D.Run(15*time.Second, "inspect", "-f", "{{.Id}}", kv); id == oldID {
+		t.Error("reset must make a new container")
+	}
+	l, _ := a.Find(r.ID)
+	if l == nil || l.Svc["kv"] == nil || strconv.Itoa(l.Svc["kv"].Ports[6379]) != port {
+		t.Errorf("reset must keep the host port %s: %+v", port, l)
+	}
+	if l != nil && !l.Expires.Truncate(time.Second).Equal(r.Expires.Truncate(time.Second)) {
+		t.Errorf("reset must keep the expiry: %v != %v", l.Expires, r.Expires)
+	}
+
+	// a changed fixture is a new golden image, loaded by reset
+	setFixture("two")
+	if _, err := a.Reset(p, repo, r.ID, []string{"kv"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := kvGet(t, a, kv, "k"); got != "two" {
+		t.Errorf("reset after a changed fixture: %q", got)
+	}
+	if err := a.Down(r.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Reset(p, repo, r.ID, nil); err != errNoLease {
+		t.Errorf("reset of a removed lease: %v", err)
+	}
+}
+
+// A snapshot path that holds no data (not the data directory of the service) is an error at build time, not a lease that
+// starts empty without saying so.
+func TestDockerGenericSnapshotOfAnEmptyDirectory(t *testing.T) {
+	a := testApp(t, 1)
+	if !a.D.ImageExists("redis:7-alpine") {
+		t.Skip("redis:7-alpine is not present")
+	}
+	p, repo := repoWith(t, `{"name":"selftest","services":{
+		"kv":{"kind":"generic","image":"redis:7-alpine","ports":{"main":6379},"snapshot":"/srv/nothing"}}}`)
+	if _, err := a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: time.Hour}); err == nil || !strings.Contains(err.Error(), "is empty after the service ran") {
+		t.Fatalf("want the empty-directory error: %v", err)
+	}
+	if n := len(mine(a)); n != 0 {
+		t.Errorf("%d leases left", n)
 	}
 }

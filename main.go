@@ -27,6 +27,7 @@ const usageText = `estol (Catalan for a fleet, said es-TOL): isolated Postgres, 
   estol ls                             list leases
   estol gc                             remove expired or orphaned leases, prune old golden images
   estol golden [flags]                 build (or find) the golden image for the profile
+  estol reset [flags] ID [SERVICE...]  put a lease's services with a golden image back to it, on the same ports; changed key_paths files are loaded first
   estol doctor                         check docker, the VM size and the images
   estol check [--profile FILE]         read the profile without docker: services, placeholders, the env a lease would get
   estol version                        print the version (also -v, --version)
@@ -235,6 +236,8 @@ func main() {
 		code = cmdGC(args)
 	case "golden":
 		code = cmdGolden(args)
+	case "reset":
+		code = cmdReset(args)
 	case "doctor":
 		code = cmdDoctor(args)
 	case "check":
@@ -498,6 +501,42 @@ func cmdUp(args []string) int {
 	for _, k := range keys {
 		fmt.Printf("export %s=%s\n", k, shq(res.Env[k]))
 	}
+	return 0
+}
+
+func cmdReset(args []string) int {
+	fs := flag.NewFlagSet("reset", flag.ContinueOnError)
+	c := addCommon(fs)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() < 1 {
+		fmt.Fprintln(os.Stderr, "usage: estol reset [flags] ID [SERVICE...]")
+		return 2
+	}
+	p, repo, err := LoadProfile(c.profile, ".")
+	if err != nil {
+		return fail(err)
+	}
+	in := watchSignals(true)
+	app, err := c.app(os.Stderr)
+	if err != nil {
+		return fail(err)
+	}
+	app.SetStop(in.stop)
+	t0 := time.Now()
+	done, err := app.Reset(p, repo, fs.Arg(0), fs.Args()[1:])
+	if err == errNoLease {
+		fmt.Fprintf(os.Stderr, "estol: no lease %s on %s (--context, --host or the config file say where else to look)\n", fs.Arg(0), app.D.Where())
+		return 1
+	}
+	if err != nil {
+		if err == errInterrupted {
+			return in.code()
+		}
+		return fail(err)
+	}
+	fmt.Printf("reset %s: %s (%.2fs)\n", fs.Arg(0), strings.Join(done, ", "), time.Since(t0).Seconds())
 	return 0
 }
 
