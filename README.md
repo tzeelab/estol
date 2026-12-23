@@ -16,10 +16,10 @@ Use it if several coding agents or several test runs touch the databases of one 
 
 - A `docker` CLI on `PATH` and a Docker daemon on the same machine (ports are published on `127.0.0.1` of the daemon's machine). estol never pulls images: pull what the profile names first.
 - **Tested:** macOS on Apple Silicon (Apple M4 Pro, 24 GB), with a dedicated colima VM (4 CPU, 6 GiB, 20 GiB disk, Ubuntu guest, Docker 29.x).
-- **Checked once in CI, not otherwise used:** native Docker on Linux. The unit tests pass on Ubuntu and macOS runners, and the tests that need a daemon passed once on an Ubuntu runner of GitHub Actions (about 80 s; four tests for heavier services were skipped because their images were not pulled). They run nightly from then on, best effort, and may fail without failing the build.
+- **Checked once in CI, not otherwise used:** native Docker on Linux. The unit tests pass on Ubuntu and macOS runners, and the tests that need a daemon passed once on an Ubuntu runner of GitHub Actions (about 70 s; four tests for heavier services were skipped because their images were not pulled). They run nightly from then on, best effort, and may fail without failing the build.
 - **Untested:** Docker Desktop, OrbStack, Intel Macs, and Linux with a remote or rootless daemon. CI cross-builds linux/amd64, linux/arm64, darwin/amd64 and darwin/arm64.
 - **Windows is not supported** (estol uses file locks and process groups). Use WSL2, also untested.
-- To build: Go 1.23 or newer (`go.mod` says 1.23; CI tests 1.23, 1.24 and the current stable release on Linux and macOS). Go 1.22 is not enough: on current macOS a binary built with it is killed by `dyld` ("missing LC_UUID load command") as soon as it starts.
+- To build: Go 1.23 or newer (`go.mod` says 1.23; CI tests 1.23, 1.24 and the current stable release on Linux and macOS). Go 1.22 is not supported and not tested: on a current macOS runner a `go test -race` binary built with Go 1.22 was killed by `dyld` ("missing LC_UUID load command"); a plain build with it was not tried.
 
 ## Install
 
@@ -239,7 +239,7 @@ To clean up: `estol down --all` removes every lease on the daemon. `estol gc` re
 - **Two OS users on one daemon** use separate admission locks (the lock is in each user's state directory), so together they can exceed the cap.
 - **Services.** Postgres 16 and MySQL 8.4 images were tested. MariaDB, MySQL 8.0 and 9, and Postgres 18 were not. Generic services have no snapshot and start empty.
 - **Platforms.** macOS with colima is the setup it was developed and measured on; Linux was checked once in CI (see above). A daemon on another machine does not work. The loopback check applies to `--host`, the variables, the config file and `DOCKER_HOST`; the endpoint of a docker context is not checked, so a context that points at a remote daemon would make leases there, where their ports are not reachable from your machine.
-- **Image licences are yours.** estol pulls and ships no image. The MySQL image is GPL-2. Redis 7.4 and later is under RSALv2 or SSPL, and `redis:7-alpine` may be such a version.
+- **Image licences are yours.** estol pulls and ships no image. The MySQL image is GPL-2. Redis 7.4 and later is under RSALv2 or SSPL (Redis 8 adds AGPLv3 as a third option), and `redis:7-alpine` may be such a version.
 - Golden images are rebuilt when the base image id changes. A build container left by a crashed build expires after 45 min and is removed by the next `gc`, `up` or `run`.
 
 ## Status
