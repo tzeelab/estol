@@ -5,7 +5,7 @@ Sources: docs/benchmarks.md, docs/services.md and README.md. Checked in site/ind
   - every value of the benchmark data block (#bench) as a number, and the numbers in its sentences;
   - every number in the visible text and in the meta descriptions that has a decimal point or three
     digits or more, and every "N of M" pair;
-  - every line of the terminal blocks and of the CLAUDE.md block, which must be copied from the README.
+  - every line of the run output, the compose profile and the CLAUDE.md block, which must be copied from the README.
 A number with a unit ("7.59 s", "554 MiB", "2.3 times", "17%") must appear with that unit in the sources, so a
 figure that exists elsewhere in another context does not pass. Small whole numbers (under 100) are not checked on their
 own: they are counts of arms, agents and groups.
@@ -77,7 +77,7 @@ for m in re.finditer(r'<meta [^>]*(?:description|og:description)[^>]*content="([
 # 3. terminal and CLAUDE.md blocks are quoted, not paraphrased
 readme = (root / "README.md").read_text()
 pres = re.findall(r"<pre[^>]*>(.*?)</pre>", page, re.S)
-for block in pres[1:3]:  # the run output and the CLAUDE.md snippet
+for block in pres[1:4]:  # the run output, the compose profile and the CLAUDE.md snippet
     for line in html.unescape(re.sub(r"<[^>]+>", "", block)).splitlines():
         line = line.strip().removeprefix("$ ").strip()
         if line and line not in readme:
