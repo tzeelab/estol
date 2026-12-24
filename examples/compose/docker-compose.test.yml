@@ -1,0 +1,26 @@
+# An ordinary compose file for tests, with fixed ports and names: `docker compose -f docker-compose.test.yml up` works
+# too, once. `estol run` makes a separate copy of it for every run.
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: shop-db
+    ports: ["5432:5432"]
+    environment: {POSTGRES_USER: shop, POSTGRES_PASSWORD: shop, POSTGRES_DB: shop}
+    volumes:
+      - dbdata:/var/lib/postgresql/data
+      - ./db/schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
+    healthcheck: {test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "shop"]}
+    mem_limit: 512m
+  cache:
+    image: redis:7-alpine
+    container_name: shop-cache
+    ports: ["6379:6379"]
+  seed-cache:
+    image: redis:7-alpine
+    command: ["redis-cli", "-h", "cache", "set", "greeting", "hello"]
+    depends_on: [cache]
+  admin: # not in the profile, so no lease starts it
+    image: redis:7-alpine
+    ports: ["8081:8081"]
+volumes:
+  dbdata:

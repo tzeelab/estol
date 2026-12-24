@@ -1,10 +1,13 @@
 package main
 
 import (
+	"cmp"
 	"fmt"
+	"maps"
 	"net"
+	"path"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -23,10 +26,11 @@ type Service struct {
 	InitSQL      []string          `json:"init_sql_files"` // run in `database`, paths relative to the repo
 	Args         []string          `json:"args"`           // server settings; replace the kind's defaults
 	Memory       string            `json:"memory"`
-	Ports        map[string]int    `json:"ports"`   // generic: name to container port
-	Env          map[string]string `json:"env"`     // generic: container environment
-	Command      []string          `json:"command"` // generic: arguments for the image's entrypoint (its CMD)
-	Tmpfs        []string          `json:"tmpfs"`   // generic: paths that live in memory (paths the image declares VOLUME always do)
+	Ports        map[string]int    `json:"ports"`              // generic: name to container port
+	Env          map[string]string `json:"env"`                // generic: container environment
+	Command      []string          `json:"command"`            // generic: arguments for the image's entrypoint (its CMD)
+	Tmpfs        []string          `json:"tmpfs"`              // generic: paths that live in memory (paths the image declares VOLUME always do)
+	Snapshot     string            `json:"snapshot,omitempty"` // generic: the image's data directory; it gets a golden image like a Postgres or MySQL one
 	ReadyPort    string            `json:"ready_port"`
 	ReadyCmd     []string          `json:"ready_cmd"`     // run in the container; ready when it exits 0
 	ReadyTimeout int               `json:"ready_timeout"` // seconds
@@ -38,6 +42,12 @@ type Svc struct {
 	Service
 	order  []string        // port names, first port first: by the number the profile gives, then by name; stays the same when ports are picked
 	picked map[string]bool // ports estol chose: the container listens on the host port (the same number)
+	entry  []string        // generic snapshot service, set by Up and Reset: the image's ENTRYPOINT and CMD, which the lease runs itself
+	cmd    []string        // once the data directory is filled
+	pin    map[int]int     // container port to the host port it must get again (Reset); nil: docker chooses
+
+	service string // kind compose: the name of the service in the compose file
+	once    bool   // kind compose: a job, which ends before the lease is ready
 }
 
 var (
@@ -51,7 +61,7 @@ var allowedFields = map[string]map[string]bool{
 	"postgres": {"image": true, "user": true, "password": true, "database": true, "databases": true, "init_sql_files": true, "args": true, "memory": true},
 	"mysql":    {"image": true, "user": true, "password": true, "database": true, "databases": true, "init_sql_files": true, "args": true, "memory": true},
 	"redis":    {"image": true, "memory": true},
-	"generic":  {"image": true, "memory": true, "ports": true, "env": true, "command": true, "tmpfs": true, "ready_port": true, "ready_cmd": true, "ready_timeout": true},
+	"generic":  {"image": true, "memory": true, "ports": true, "env": true, "command": true, "tmpfs": true, "ready_port": true, "ready_cmd": true, "ready_timeout": true, "snapshot": true},
 }
 
 // setFields names the fields the profile gave a value.
@@ -77,13 +87,19 @@ func (s Service) setFields() []string {
 	add("ready_port", s.ReadyPort != "")
 	add("ready_cmd", len(s.ReadyCmd) > 0)
 	add("ready_timeout", s.ReadyTimeout != 0)
+	add("snapshot", s.Snapshot != "")
 	return out
 }
 
 func isSQL(kind string) bool { return kind == "postgres" || kind == "mysql" }
 
-// snapshot services have a golden image: their data directory is built once and copied per lease.
-func (s Svc) snapshot() bool { return isSQL(s.Kind) }
+// snapshot services have a golden image: their data directory is built once and copied per lease. A generic service has
+// one when the profile names its data directory.
+func (s Svc) snapshot() bool { return isSQL(s.Kind) || s.Snapshot != "" }
+
+// namedPorts says whether the service has {S_<port>_port} placeholders: generic, with the names the profile gives, and
+// compose, where the container port is the name.
+func (s Svc) namedPorts() bool { return s.Kind == "generic" || s.Kind == "compose" }
 
 type namedPort struct {
 	Name string
@@ -115,12 +131,7 @@ func portOrder(ports map[string]int) []string {
 	for n := range ports {
 		names = append(names, n)
 	}
-	sort.Slice(names, func(i, j int) bool {
-		if ports[names[i]] != ports[names[j]] {
-			return ports[names[i]] < ports[names[j]]
-		}
-		return names[i] < names[j]
-	})
+	slices.SortFunc(names, func(a, b string) int { return cmp.Or(cmp.Compare(ports[a], ports[b]), strings.Compare(a, b)) })
 	return names
 }
 
@@ -137,12 +148,10 @@ func (s Svc) resolve(pick func() (int, error)) (Svc, error) {
 	if len(picks) == 0 {
 		return s, nil
 	}
-	sort.Strings(picks)
+	slices.Sort(picks)
 	r := s
 	r.Ports = map[string]int{}
-	for n, p := range s.Ports {
-		r.Ports[n] = p
-	}
+	maps.Copy(r.Ports, s.Ports)
 	r.picked = map[string]bool{}
 	for _, n := range picks {
 		p, err := pick()
@@ -186,6 +195,9 @@ func (s Svc) selfArgs(a []string) []string {
 }
 
 func (s Svc) dataDir() string {
+	if s.Snapshot != "" {
+		return s.Snapshot
+	}
 	if s.Kind == "mysql" {
 		return "/var/lib/mysql"
 	}
@@ -260,7 +272,7 @@ func (s Svc) applicable() error {
 			for k := range allowed {
 				ok = append(ok, k)
 			}
-			sort.Strings(ok)
+			slices.Sort(ok)
 			return fmt.Errorf("service %s: %s does not apply to kind %s (it takes: %s)", s.Name, f, s.Kind, strings.Join(ok, ", "))
 		}
 	}
@@ -345,16 +357,35 @@ func (s Svc) validate() error {
 			return w("tmpfs path %q must be absolute and match %s", t, pathRe)
 		}
 	}
+	if s.Snapshot == "" {
+		return nil
+	}
+	if !pathRe.MatchString(s.Snapshot) || s.Snapshot == "/" || path.Clean(s.Snapshot) != s.Snapshot {
+		return w("snapshot %q must be an absolute path to the data directory, not /, written as path.Clean writes it (no trailing slash, no . or ..), and match %s", s.Snapshot, pathRe)
+	}
+	for _, t := range s.Tmpfs {
+		if strings.TrimRight(t, "/") == strings.TrimRight(s.Snapshot, "/") || strings.HasPrefix(t, s.Snapshot+"/") || strings.HasPrefix(t, s.Snapshot+":") {
+			return w("tmpfs %q lies in the snapshot directory %q, which estol mounts itself", t, s.Snapshot)
+		}
+	}
+	for n, p := range s.Ports {
+		if p == 0 {
+			return w("port %q is 0 (estol picks it): a service whose address is part of its data cannot have a snapshot", n)
+		}
+	}
 	return nil
 }
 
 // placeholderSuffixes are the {name_suffix} values a service provides.
 func (s Svc) placeholderSuffixes() []string {
+	if len(s.cports()) == 0 { // a compose service that publishes nothing
+		return nil
+	}
 	out := []string{"host", "port", "addr"}
 	if isSQL(s.Kind) {
 		return append(out, "user", "password", "database", "dsn", "url")
 	}
-	if s.Kind == "generic" {
+	if s.namedPorts() {
 		for _, p := range s.cports() {
 			out = append(out, p.Name+"_port", p.Name+"_addr")
 		}
@@ -369,7 +400,7 @@ func (s Svc) values(hostPorts map[int]int) map[string]string {
 	for _, k := range s.placeholderSuffixes() {
 		v[s.Name+"_"+k] = ""
 	}
-	if hostPorts == nil {
+	if hostPorts == nil || len(s.cports()) == 0 {
 		return v
 	}
 	set := func(k, x string) { v[s.Name+"_"+k] = x }
@@ -378,7 +409,7 @@ func (s Svc) values(hostPorts map[int]int) map[string]string {
 	first := s.cports()[0].Port
 	set("port", strconv.Itoa(hostPorts[first]))
 	set("addr", addr(first))
-	if s.Kind == "generic" {
+	if s.namedPorts() {
 		for _, p := range s.cports() {
 			set(p.Name+"_port", strconv.Itoa(hostPorts[p.Port]))
 			set(p.Name+"_addr", addr(p.Port))
@@ -415,13 +446,24 @@ func (s Svc) agentEnv(hostPorts map[int]int) map[string]string {
 	return out
 }
 
-// tmpfsSize leaves room under the memory limit for the engine itself, so a full data dir ends in ENOSPC, not an OOM kill.
-func tmpfsSize(mem string) string {
-	n := memoryMiB(mem) - 192
-	if n < 128 {
-		n = 128
+// tmpfsSize leaves room under the memory limit for the engine itself: the data directory counts against the limit with
+// what the service uses, so it must not be allowed the whole limit. It does not make an OOM kill impossible (MongoDB at
+// 1 GiB was killed while loading), only the tmpfs alone cannot cause one.
+func tmpfsSize(mem string) string { return strconv.Itoa(tmpfsMiB(mem)) + "m" }
+
+func tmpfsMiB(mem string) int {
+	return max(memoryMiB(mem)-192, 128)
+}
+
+// envArgs are the -e options of a generic service, placeholders of its own filled in.
+func (s Svc) envArgs() []string {
+	keys := slices.Sorted(maps.Keys(s.Env))
+	var out []string
+	for _, k := range keys {
+		v, _ := s.selfValue(s.Env[k])
+		out = append(out, "-e", k+"="+v)
 	}
-	return strconv.Itoa(n) + "m"
+	return out
 }
 
 // memoryMiB converts 512m / 1g.

@@ -12,5 +12,5 @@ In scope:
 - a way around the checks that refuse a world-writable profile or a daemon that is not local.
 
 Out of scope, and described in [docs/usage.md](docs/usage.md#security):
-- a profile you chose to run: `migrate` commands in `.estol.json` run on your machine with your rights, like a Makefile;
+- a profile you chose to run: `migrate` and `after_ready` commands in `.estol.json` run on your machine with your rights, like a Makefile;
 - the docker daemon itself, and the throw-away database passwords (`admin`/`admin`, `root`/`root`), which are visible in `docker inspect`.

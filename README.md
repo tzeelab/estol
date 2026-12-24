@@ -58,7 +58,7 @@ So estol is not faster than a good harness of your own. It is that harness, alre
 
 ## Quickstart
 
-You need a `docker` CLI, a Docker daemon on the same machine, and Go 1.23 or newer.
+You need a `docker` CLI, a Docker daemon on the same machine, and Go 1.27 or newer.
 
 ```sh
 # 1. pull the images (estol never pulls them for you)
@@ -146,6 +146,8 @@ If an agent is killed, a later `estol run` removes what it left behind, once tha
 
 **3. Run your tests** with `estol run -- <your test command>`. Tests that hard-code a host or a port have to read it from the environment instead.
 
+**Already have a compose file for your tests?** Point the profile at it instead of listing the services: see [docs/compose.md](docs/compose.md).
+
 Every field and placeholder is in [docs/profile.md](docs/profile.md). More profiles, including MySQL and Kafka, are in [`examples/`](examples).
 
 ## Tell your agents
@@ -166,9 +168,10 @@ Do not edit .estol.json unless the task is about the profile.
 | Command | What it does |
 |---|---|
 | `estol run -- CMD` | Start a lease, run the command in it, remove the lease |
-| `estol check` | Read the profile and show what a run would get. Needs no Docker |
+| `estol check` | Read the profile and show what a run would get. Needs no Docker (for a compose file: the docker CLI, no daemon) |
 | `estol ls` | Show the running leases and the limit |
 | `estol up` / `estol down ID` | Start a lease and keep it / remove it |
+| `estol reset ID` | Put a lease's databases back to the golden image, on the same ports |
 | `estol gc` | Remove dead leases and old golden images |
 | `estol doctor` | Check Docker, the lease limit and missing images |
 
@@ -176,7 +179,7 @@ Do not edit .estol.json unless the task is about the profile.
 
 ## Security
 
-- **A profile is code.** Its `migrate` commands run on your machine with your rights, like a Makefile. Read `.estol.json` before you run estol in a repository you did not write.
+- **A profile is code.** Its `migrate` and `after_ready` commands run on your machine with your rights, like a Makefile. Read `.estol.json` before you run estol in a repository you did not write.
 - **An agent that can edit `.estol.json` can run commands on your machine.**
 - Services are published on `127.0.0.1` only, with throw-away passwords. Other users of the same machine can still reach those ports.
 
@@ -196,6 +199,7 @@ Postgres 16 and MySQL 8.4 are the tested database versions.
 ## Documentation
 
 - [Profile reference](docs/profile.md): every field, placeholder and example
+- [Compose](docs/compose.md): run an existing compose file, once per agent
 - [Usage](docs/usage.md): commands, exit codes, choosing a Docker daemon, a dedicated VM, limits
 - [Services](docs/services.md): how each kind of service is built and started
 - [Design](docs/design.md): how it works inside, and why

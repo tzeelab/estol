@@ -7,7 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -16,7 +16,7 @@ import (
 
 // EnsureGolden returns the golden image tag of each snapshot service (name to tag) for this profile and repo state,
 // building them when missing. One build per key at a time: other callers wait, then find the images. A profile
-// without a postgres or mysql service has none.
+// without a service that has a golden image (postgres, mysql, generic with snapshot) has none.
 func (a *App) EnsureGolden(p Profile, repo string) (map[string]string, error) {
 	snap := p.snapshotSvcs()
 	tags := map[string]string{}
@@ -81,6 +81,67 @@ func buildArgs(s Svc, name, expires string, volumes []string) []string {
 		"-e", "PGDATA=/golden", "-p", "127.0.0.1::5432", s.Image)
 }
 
+// genericBuildArgs is the docker run command of the build container of a generic snapshot service: the image's own
+// entrypoint and the service's own settings, with its data directory on a named volume. A tmpfs is gone once the
+// container stops, and the data can only be copied from a service that has stopped.
+func genericBuildArgs(s Svc, name, expires string, volumes []string) []string {
+	run := []string{"run", "-d", "--pull", "never", "--name", name, "--memory", s.Memory, "--label", lRole + "=build", "--label", lExpires + "=" + expires,
+		"-v", name + ":" + s.Snapshot}
+	for _, cp := range s.cports() {
+		run = append(run, "-p", "127.0.0.1::"+strconv.Itoa(cp.Port))
+	}
+	for _, v := range append(append([]string{}, s.Tmpfs...), volumes...) {
+		run = append(run, "--tmpfs", v)
+	}
+	run = append(run, s.envArgs()...)
+	return append(append(run, s.Image), s.selfArgs(s.Command)...)
+}
+
+// copyScript runs in a container of the service's image, as root, with the stopped service's data on /src and the size
+// the tmpfs of a lease allows, in KiB, as $1. It prints EMPTY, or BIG and the size, or the owner of /src and its size.
+const copyScript = `set -e; [ -n "$(ls -A /src)" ] || { echo EMPTY; exit 0; }; kb=$(du -sk /src | cut -f1); [ "$kb" -le "$1" ] || { echo "BIG $kb"; exit 0; }; mkdir -p /golden; stat -c %u:%g /src; cp -a /src/. /golden/; echo "$kb"`
+
+// copyResult reads what copyScript printed: the owner uid:gid of the data directory, or the reason there is no golden image.
+func copyResult(s Svc, out string) (owner string, sizeMiB int, err error) {
+	f := strings.Fields(out)
+	switch {
+	case len(f) == 1 && f[0] == "EMPTY":
+		return "", 0, fmt.Errorf("service %s: %s holds no file after the service ran: is it the data directory (snapshot)?", s.Name, s.Snapshot)
+	case len(f) == 2 && f[0] == "BIG":
+		kb, _ := strconv.Atoi(f[1])
+		return "", (kb + 1023) / 1024, fmt.Errorf("service %s: the data in %s is %d MiB and does not fit the tmpfs of a lease (%d MiB: memory %s minus 192 MiB); give the service a higher memory", s.Name, s.Snapshot, (kb+1023)/1024, tmpfsMiB(s.Memory), s.Memory)
+	case len(f) == 2 && ownerRe.MatchString(f[0]):
+		kb, _ := strconv.Atoi(f[1])
+		return f[0], (kb + 1023) / 1024, nil
+	}
+	return "", 0, fmt.Errorf("service %s: cannot read the owner and size of %s: %q", s.Name, s.Snapshot, out)
+}
+
+// stoppedCleanly says whether the state "OOMKilled ExitCode" of a stopped build container allows committing its data.
+// The JVM of Elasticsearch exits 143 (SIGTERM) after its own clean shutdown; mongod, Redis and the SQL engines exit 0.
+func stoppedCleanly(kind, st string) bool {
+	return st == "false 0" || (kind == "generic" && st == "false 143")
+}
+
+// copyData copies the stopped service's data directory to /golden in a container of the same image (so that the image
+// committed from it has the service's own files around the data). It returns the owner of the directory, which the
+// lease runs the service as, and refuses a directory without files (a wrong `snapshot` path) and one that will not fit.
+func (a *App) copyData(s Svc, build string) (string, error) {
+	out, err := a.D.Run(15*time.Minute, "run", "--pull", "never", "--name", build+"-copy", "--user", "0", "--entrypoint", "sh",
+		"--memory", s.Memory, "--pids-limit", "256", "--network", "none",
+		"--label", lRole+"=build", "--label", lExpires+"="+strconv.FormatInt(time.Now().Add(45*time.Minute).Unix(), 10),
+		"-v", build+":/src:ro", s.Image, "-c", copyScript, "copy", strconv.Itoa(tmpfsMiB(s.Memory)*1024))
+	if err != nil {
+		return "", wrapErr(err, "service %s: copying %s (the image needs sh, ls, du, cut, stat, mkdir and cp)", s.Name, s.Snapshot)
+	}
+	owner, size, err := copyResult(s, out)
+	if err != nil {
+		return "", err
+	}
+	a.logf("service %s: %d MiB of data in %s (tmpfs of a lease: %d MiB)", s.Name, size, s.Snapshot, tmpfsMiB(s.Memory))
+	return owner, nil
+}
+
 // sql runs SQL in the build container: stdin is the script, db the database it runs in.
 func (a *App) sql(s Svc, name, db, stdin string, extra ...string) error {
 	var args []string
@@ -141,14 +202,25 @@ func (a *App) buildGolden(p Profile, repo, key string, tags map[string]string) e
 	bname := func(s Svc) string { return "agentbed-build-" + key[:12] + "-" + s.Name }
 	removeAll := func() {
 		for _, s := range snap {
-			a.cleanup().Run(120*time.Second, "rm", "-f", "-v", bname(s)) // a stale one is from a crashed build (we hold the key lock)
+			a.cleanup().Run(120*time.Second, "rm", "-f", "-v", bname(s)+"-copy", bname(s)) // a stale one is from a crashed build (we hold the key lock)
+			if s.Kind == "generic" {
+				a.cleanup().Run(120*time.Second, "volume", "rm", "-f", bname(s))
+			}
 		}
 	}
 	removeAll()
 	defer removeAll()
 	expires := strconv.FormatInt(time.Now().Add(45*time.Minute).Unix(), 10) // longer than the steps below add up to
 	for _, s := range snap {
-		if _, err := a.D.Run(120*time.Second, buildArgs(s, bname(s), expires, a.volumeTmpfs(s.Image, []string{s.dataDir()}))...); err != nil {
+		covered := append(append([]string{}, s.Tmpfs...), s.dataDir())
+		args := buildArgs(s, bname(s), expires, a.volumeTmpfs(s.Image, covered))
+		if s.Kind == "generic" {
+			if _, err := a.D.Run(60*time.Second, "volume", "create", "--label", lRole+"=build", "--label", lExpires+"="+expires, bname(s)); err != nil {
+				return wrapErr(err, "service %s", s.Name)
+			}
+			args = genericBuildArgs(s, bname(s), expires, a.volumeTmpfs(s.Image, covered))
+		}
+		if _, err := a.D.Run(120*time.Second, args...); err != nil {
 			return wrapErr(err, "service %s", s.Name)
 		}
 	}
@@ -160,11 +232,19 @@ func (a *App) buildGolden(p Profile, repo, key string, tags map[string]string) e
 		}
 		hp[s.Name] = m
 	}
-	if err := a.waitAll(snap, bname, hp, func(Svc) time.Duration { return 90 * time.Second }); err != nil {
+	if err := a.waitAll(snap, bname, hp, func(s Svc) time.Duration {
+		if s.Kind == "generic" {
+			return time.Duration(s.ReadyTimeout) * time.Second
+		}
+		return 90 * time.Second
+	}); err != nil {
 		return err
 	}
 	owners := map[string]string{}
 	for _, s := range snap {
+		if s.Kind == "generic" {
+			continue // its owner is read from the data directory once the service has stopped
+		}
 		owner, err := a.D.Run(30*time.Second, "exec", bname(s), "sh", "-c", "echo $(id -u "+s.osUser()+"):$(id -g "+s.osUser()+")")
 		if err != nil || !ownerRe.MatchString(owner) {
 			return fmt.Errorf("cannot read the %s uid:gid in %s: %q %v", s.osUser(), s.Image, owner, err)
@@ -179,6 +259,7 @@ func (a *App) buildGolden(p Profile, repo, key string, tags map[string]string) e
 		if err != nil {
 			return err
 		}
+		env = a.hostEnv(env)
 		for _, c := range p.Migrate {
 			a.logf("running migrate command from the profile, in %s: %s", repo, strings.Join(c, " "))
 			if err := runHost(c, repo, env, a.Log, a.Stop); err != nil {
@@ -190,13 +271,25 @@ func (a *App) buildGolden(p Profile, repo, key string, tags map[string]string) e
 		if _, err := a.D.Run(120*time.Second, "stop", "-t", "60", bname(s)); err != nil {
 			return err
 		}
-		if st, _ := a.D.Run(15*time.Second, "inspect", "-f", "{{.State.OOMKilled}} {{.State.ExitCode}}", bname(s)); st != "false 0" {
+		st, _ := a.D.Run(15*time.Second, "inspect", "-f", "{{.State.OOMKilled}} {{.State.ExitCode}}", bname(s))
+		if !stoppedCleanly(s.Kind, st) {
 			return fmt.Errorf("service %s did not stop cleanly (oom, exit code: %s): its data directory may be incomplete", s.Name, st)
+		}
+		if s.Kind == "generic" {
+			owner, err := a.copyData(s, bname(s))
+			if err != nil {
+				return err
+			}
+			owners[s.Name] = owner
 		}
 	}
 	for _, s := range snap {
+		src := bname(s) // a generic service is committed from the container that copied its data to /golden
+		if s.Kind == "generic" {
+			src += "-copy"
+		}
 		if _, err := a.D.Run(300*time.Second, "commit", "--change", "LABEL agentbed.role=golden", "--change", "LABEL agentbed.golden="+key, "--change", "LABEL agentbed.profile="+p.Name,
-			"--change", "LABEL agentbed.service="+s.Name, "--change", "LABEL agentbed.uid="+owners[s.Name], bname(s), tags[s.Name]); err != nil {
+			"--change", "LABEL agentbed.service="+s.Name, "--change", "LABEL agentbed.uid="+owners[s.Name], src, tags[s.Name]); err != nil {
 			return err
 		}
 	}
@@ -258,8 +351,8 @@ type goldenSet struct {
 // the old scheme, never one built in the last 24 hours (an Up that has the tags but has not started its containers yet
 // would fail). Pure, so it is unit tested.
 func pruneRefs(sets []*goldenSet, keep int, now time.Time) []string {
-	list := append([]*goldenSet{}, sets...)
-	sort.Slice(list, func(i, j int) bool { return list[i].newest.After(list[j].newest) })
+	list := slices.Clone(sets)
+	slices.SortFunc(list, func(a, b *goldenSet) int { return b.newest.Compare(a.newest) }) // newest first
 	var out []string
 	kept := 0
 	for _, s := range list {
@@ -283,7 +376,7 @@ func (a *App) PruneGolden(keep int) (int, error) {
 		return 0, err
 	}
 	byProfile := map[string]map[string]*goldenSet{}
-	for _, line := range strings.Split(out, "\n") {
+	for line := range strings.SplitSeq(out, "\n") {
 		f := strings.Split(line, "|")
 		if len(f) != 2 || f[0] == "" || f[1] == "<none>" {
 			continue

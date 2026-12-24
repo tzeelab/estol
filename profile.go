@@ -7,10 +7,11 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -19,12 +20,14 @@ import (
 // Profile says how one repo's tests find their databases, caches and ports. It is read from .estol.json (or the old name .agentbed.json): a list of
 // services, or (older profiles) the pg_* and redis_* fields, which become the services pg and redis.
 type Profile struct {
-	Name     string             `json:"name"`
-	Services map[string]Service `json:"services"`
-	Migrate  [][]string         `json:"migrate"`   // host commands run in the repo, with Env pointing at the build instance
-	KeyPaths []string           `json:"key_paths"` // files or dirs whose content decides when the golden images are rebuilt
-	Env      map[string]string  `json:"env"`
-	Ports    int                `json:"ports"` // free host ports reserved for the agent's own servers: {port0}, {port1}, ...
+	Name       string             `json:"name"`
+	Services   map[string]Service `json:"services"`
+	Migrate    [][]string         `json:"migrate"`   // host commands run in the repo, with Env pointing at the build instance
+	KeyPaths   []string           `json:"key_paths"` // files or dirs whose content decides when the golden images are rebuilt
+	Env        map[string]string  `json:"env"`
+	Compose    *Compose           `json:"compose"`     // take the services from a compose file instead (compose.go)
+	AfterReady [][]string         `json:"after_ready"` // host commands run in the repo once per lease, when its services are ready
+	Ports      int                `json:"ports"`       // free host ports reserved for the agent's own servers: {port0}, {port1}, ...
 
 	// older spelling of services pg (postgres) and redis
 	PGImage     string   `json:"pg_image"`
@@ -84,6 +87,12 @@ func (p Profile) legacyFieldsSet() []string {
 
 // normalise turns the profile's services, or the older pg_* and redis_* fields, into p.Svcs with defaults filled in.
 func (p *Profile) normalise() error {
+	if p.Compose != nil {
+		if p.Services != nil || len(p.legacyFieldsSet()) > 0 {
+			return fmt.Errorf("compose together with services (or pg_* and redis_* fields): a profile takes its services from one place")
+		}
+		return p.Compose.validate() // p.Svcs is filled when the file is read: resolveCompose
+	}
 	svcs := map[string]Service{}
 	if p.Services != nil {
 		if l := p.legacyFieldsSet(); len(l) > 0 {
@@ -103,11 +112,7 @@ func (p *Profile) normalise() error {
 	if len(svcs) > 8 {
 		return fmt.Errorf("%d services: at most 8", len(svcs))
 	}
-	names := make([]string, 0, len(svcs))
-	for n := range svcs {
-		names = append(names, n)
-	}
-	sort.Strings(names)
+	names := slices.Sorted(maps.Keys(svcs))
 	p.Svcs = nil
 	for _, n := range names {
 		s := Svc{Name: n, Service: svcs[n]}
@@ -130,6 +135,9 @@ func (p *Profile) normalise() error {
 // Placeholders lists every {name} an env value may use, with the service or source it comes from.
 func (p Profile) Placeholders() []string {
 	out := []string{"lease"}
+	if p.Compose != nil {
+		out = append(out, "project")
+	}
 	for i := 0; i < p.Ports; i++ {
 		out = append(out, "port"+strconv.Itoa(i))
 	}
@@ -151,6 +159,34 @@ func (p *Profile) validate() error {
 	if err := p.normalise(); err != nil {
 		return err
 	}
+	if err := p.checkEnv(); err != nil {
+		return err
+	}
+	for _, kp := range p.KeyPaths {
+		if err := relPath(kp); err != nil {
+			return err
+		}
+	}
+	for _, c := range append(append([][]string{}, p.Migrate...), p.AfterReady...) {
+		if len(c) == 0 || c[0] == "" {
+			return fmt.Errorf("empty migrate or after_ready command")
+		}
+	}
+	if len(p.Migrate) > 0 && p.Compose != nil {
+		return fmt.Errorf("migrate fills golden images, which the services of a compose file do not have: use after_ready, which runs in every lease")
+	}
+	if len(p.Migrate) > 0 && len(p.KeyPaths) == 0 {
+		return fmt.Errorf("migrate needs key_paths: the files it reads, so the golden image is rebuilt when they change (otherwise a stale image is reused for ever)")
+	}
+	if len(p.Migrate) > 0 && len(p.snapshotSvcs()) == 0 {
+		return fmt.Errorf("migrate needs a service with a golden image to run against: postgres, mysql, or a generic service with a snapshot")
+	}
+	return nil
+}
+
+// checkEnv checks the names and the placeholders of Env. The ports of a compose service are only known once the file
+// is read: until then any port of a listed service passes, and resolveCompose checks again.
+func (p Profile) checkEnv() error {
 	known := map[string]bool{}
 	for _, n := range p.Placeholders() {
 		known[n] = true
@@ -161,7 +197,7 @@ func (p *Profile) validate() error {
 		}
 		for _, m := range placeRe.FindAllStringSubmatch(v, -1) {
 			n := m[1]
-			if known[n] {
+			if known[n] || (p.Compose != nil && p.Svcs == nil && p.Compose.mayHave(n)) {
 				continue
 			}
 			if isPortPlaceholder(n) {
@@ -169,22 +205,6 @@ func (p *Profile) validate() error {
 			}
 			return fmt.Errorf("env %s: unknown placeholder {%s} (known: %s)", k, n, strings.Join(p.Placeholders(), " "))
 		}
-	}
-	for _, kp := range p.KeyPaths {
-		if err := relPath(kp); err != nil {
-			return err
-		}
-	}
-	for _, c := range p.Migrate {
-		if len(c) == 0 {
-			return fmt.Errorf("empty migrate command")
-		}
-	}
-	if len(p.Migrate) > 0 && len(p.KeyPaths) == 0 {
-		return fmt.Errorf("migrate needs key_paths: the files it reads, so the golden image is rebuilt when they change (otherwise a stale image is reused for ever)")
-	}
-	if len(p.Migrate) > 0 && len(p.snapshotSvcs()) == 0 {
-		return fmt.Errorf("migrate needs a postgres or mysql service to run against")
 	}
 	return nil
 }
@@ -354,7 +374,7 @@ func GoldenKey(p Profile, repo string, imageIDs map[string]string) (string, erro
 		paths = append(paths, s.InitSQL...)
 	}
 	h.Write([]byte("\x00img:" + strings.Join(ids, ",")))
-	sort.Strings(paths)
+	slices.Sort(paths)
 	for _, kp := range paths {
 		root := filepath.Join(repo, kp)
 		if _, err := os.Stat(root); err != nil {

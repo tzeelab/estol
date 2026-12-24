@@ -3,11 +3,13 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -108,14 +110,12 @@ func TestDockerParallelIsolation(t *testing.T) {
 	errs := make([]error, n)
 	times := make([]time.Duration, n)
 	var wg sync.WaitGroup
-	for i := 0; i < n; i++ {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
+	for i := range n {
+		wg.Go(func() {
 			s := time.Now()
 			res[i], errs[i] = a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: time.Hour, OwnerPID: os.Getpid()})
 			times[i] = time.Since(s)
-		}(i)
+		})
 	}
 	wg.Wait()
 	for i, e := range errs {
@@ -249,6 +249,46 @@ func deadPID(t *testing.T) int {
 		t.Fatal(err)
 	}
 	return c.Process.Pid // reaped: no such process now
+}
+
+// Admission adds up the budgets that the running leases carry in their labels.
+func TestDockerAdmissionByMemoryBudget(t *testing.T) {
+	a := testApp(t, 10)
+	redis := func(mem string) Profile {
+		p, _, err := LoadProfile(write(t, t.TempDir(), "p.json", `{"name":"selftest","services":{"r":{"kind":"redis","memory":"`+mem+`"}}}`), t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	light, heavy := redis("128m"), redis("2g") // budgets 400 and 914 MiB
+	others, _, err := a.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.VMMiB = vmReserveMiB + budgeted(others) + 400 + 914 // room for one of each
+	up := func(p Profile) (*Result, error) {
+		return a.Up(UpOpts{Profile: p, TTL: time.Hour, OwnerPID: os.Getpid()})
+	}
+	l1, err := up(light)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h1, err := up(heavy)
+	if err != nil {
+		t.Fatalf("a heavy lease that fits beside a light one: %v", err)
+	}
+	if l, _ := a.Find(h1.ID); l == nil || l.Weight != 914 {
+		t.Fatalf("the lease must carry its budget: %+v", l)
+	}
+	if _, err := up(light); err == nil || !strings.Contains(err.Error(), "no capacity") || !strings.Contains(err.Error(), "budgeted 400 MiB") {
+		t.Fatalf("a light lease beside a heavy one that took the memory must be refused with the numbers, got %v", err)
+	}
+	a.Down(h1.ID)
+	if _, err := up(light); err != nil {
+		t.Fatalf("the budget of a removed lease must be free again: %v", err)
+	}
+	a.Down(l1.ID)
 }
 
 func TestDockerDebianImageOwner(t *testing.T) {
@@ -393,7 +433,7 @@ func allLeases(a *App) []Lease { ls, _, _ := a.List(); return ls }
 
 func lastLine(out, prefix string) string {
 	r := ""
-	for _, l := range strings.Split(out, "\n") {
+	for l := range strings.SplitSeq(out, "\n") {
 		if strings.HasPrefix(l, prefix) {
 			r = l
 		}
@@ -413,7 +453,7 @@ func waitFor(t *testing.T, d time.Duration, f func() bool) {
 
 func gone(t *testing.T, pattern string) {
 	t.Helper()
-	for i := 0; i < 30; i++ {
+	for range 30 {
 		if out, _ := exec.Command("pgrep", "-f", pattern).Output(); len(out) == 0 {
 			return
 		}
@@ -538,11 +578,9 @@ func TestDockerMySQLPostgresAndGenericService(t *testing.T) {
 	var wg sync.WaitGroup
 	errs := make([]error, 2)
 	for i := range res {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
+		wg.Go(func() {
 			res[i], errs[i] = a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: time.Hour, OwnerPID: os.Getpid()})
-		}(i)
+		})
 	}
 	wg.Wait()
 	for i, e := range errs {
@@ -649,11 +687,9 @@ func TestDockerKafkaAdvertisesItsPublishedPort(t *testing.T) {
 	errs := make([]error, 2)
 	var wg sync.WaitGroup
 	for i := range res {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
+		wg.Go(func() {
 			res[i], errs[i] = a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: time.Hour, OwnerPID: os.Getpid()})
-		}(i)
+		})
 	}
 	wg.Wait()
 	for i, e := range errs {
@@ -722,11 +758,9 @@ func TestDockerOtherServicesAsGeneric(t *testing.T) {
 			errs := make([]error, 2)
 			var wg sync.WaitGroup
 			for i := range res {
-				wg.Add(1)
-				go func(i int) {
-					defer wg.Done()
+				wg.Go(func() {
 					res[i], errs[i] = a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: time.Hour, OwnerPID: os.Getpid()})
-				}(i)
+				})
 			}
 			wg.Wait()
 			for i, e := range errs {
@@ -756,4 +790,301 @@ func TestDockerOtherServicesAsGeneric(t *testing.T) {
 			}
 		})
 	}
+}
+
+// kvGet reads a key of the Redis in a lease container.
+func kvGet(t *testing.T, a *App, container, key string) string {
+	t.Helper()
+	out, err := a.D.Run(30*time.Second, "exec", container, "redis-cli", "get", key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// A generic service with a snapshot, seeded by a migrate command from a fixture file: Redis with its data in /data. The
+// service is not Postgres or MySQL, so this covers the copy step, the owner read from the data directory, the image's
+// own entrypoint run by the lease, reset on the same ports, and a changed fixture being loaded by reset.
+func TestDockerGenericSnapshotSeedAndReset(t *testing.T) {
+	a := testApp(t, 2)
+	if !a.D.ImageExists("redis:7-alpine") {
+		t.Skip("redis:7-alpine is not present: " + a.D.PullHint("redis:7-alpine"))
+	}
+	seed := `echo "$DOCKER_HOST|$DOCKER_CONTEXT" > dockerenv.txt; perl -MIO::Socket::INET -e '$s=IO::Socket::INET->new("127.0.0.1:$ENV{KV_PORT}") or die "connect"; print $s "SET k $ARGV[0]\r\nSAVE\r\n"; $x=<$s>; $y=<$s>; die "reply $x $y" unless $y=~/^\+OK/' "$(cat fixtures/v.txt)"`
+	sb, _ := json.Marshal(seed)
+	p, repo := repoWith(t, `{"name":"selftest","services":{
+		"kv":{"kind":"generic","image":"redis:7-alpine","ports":{"main":6379},"snapshot":"/data","command":["redis-server","--appendonly","no"]},
+		"cache":{"kind":"redis"}},
+		"migrate":[["sh","-c",`+string(sb)+`]],"key_paths":["fixtures"],"env":{"KV_PORT":"{kv_port}"}}`)
+	setFixture := func(v string) {
+		os.MkdirAll(filepath.Join(repo, "fixtures"), 0o755)
+		if err := os.WriteFile(filepath.Join(repo, "fixtures", "v.txt"), []byte(v), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// a new golden key every run: the seed and the copy must run, not be skipped by a cache hit from the last run
+		os.WriteFile(filepath.Join(repo, "fixtures", "nonce"), []byte(fmt.Sprint(time.Now().UnixNano())), 0o644)
+	}
+	setFixture("one")
+	r, err := a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	kv := "agentbed-" + r.ID + "-kv"
+	if got := kvGet(t, a, kv, "k"); got != "one" {
+		t.Fatalf("the seeded value is in the lease: %q", got)
+	}
+	tags, _ := a.EnsureGolden(p, repo)
+	if _, err := a.D.Run(30*time.Second, "volume", "inspect", "agentbed-build-"+tags["kv"][strings.LastIndex(tags["kv"], ":")+1:]+"-kv"); err == nil {
+		t.Error("the build volume must be removed after the build")
+	}
+	// a migrate command that runs docker must reach the daemon estol uses
+	if b, _ := os.ReadFile(filepath.Join(repo, "dockerenv.txt")); (a.D.Host != "" && !strings.HasPrefix(string(b), a.D.Host+"|")) || (a.D.Host == "" && a.D.Context != "" && !strings.HasSuffix(strings.TrimSpace(string(b)), "|"+a.D.Context)) {
+		t.Errorf("the migrate command must see the daemon estol uses (host %q, context %q): %q", a.D.Host, a.D.Context, b)
+	}
+	port := r.Env["ESTOL_KV_PORT"]
+	oldID, _ := a.D.Run(15*time.Second, "inspect", "-f", "{{.Id}}", kv)
+	labels := func() string {
+		out, err := a.D.Run(15*time.Second, "inspect", "-f", "{{json .Config.Labels}}", kv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	oldLabels := labels()
+
+	// the test changes its data; reset puts the golden data back, on the same host port, in the same lease
+	if _, err := a.D.Run(30*time.Second, "exec", kv, "redis-cli", "set", "k", "changed"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Reset(p, repo, r.ID, []string{"cache"}); err == nil || !strings.Contains(err.Error(), "no golden image") {
+		t.Errorf("a service without a golden image cannot be reset: %v", err)
+	}
+	done, err := a.Reset(p, repo, r.ID, nil)
+	if err != nil || len(done) != 1 || done[0] != "kv" {
+		t.Fatalf("reset: %v %v", done, err)
+	}
+	if got := kvGet(t, a, kv, "k"); got != "one" {
+		t.Errorf("reset must bring back the golden data: %q", got)
+	}
+	if id, _ := a.D.Run(15*time.Second, "inspect", "-f", "{{.Id}}", kv); id == oldID {
+		t.Error("reset must make a new container")
+	}
+	if got := labels(); got != oldLabels { // among them the memory budget: without it the lease counts as a small one
+		t.Errorf("reset must keep every label of the container:\n%s\nwas\n%s", got, oldLabels)
+	}
+	l, _ := a.Find(r.ID)
+	if l == nil || l.Svc["kv"] == nil || strconv.Itoa(l.Svc["kv"].Ports[6379]) != port {
+		t.Errorf("reset must keep the host port %s: %+v", port, l)
+	}
+	if l != nil && !l.Expires.Truncate(time.Second).Equal(r.Expires.Truncate(time.Second)) {
+		t.Errorf("reset must keep the expiry: %v != %v", l.Expires, r.Expires)
+	}
+
+	// a changed fixture is a new golden image, loaded by reset
+	setFixture("two")
+	if _, err := a.Reset(p, repo, r.ID, []string{"kv"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := kvGet(t, a, kv, "k"); got != "two" {
+		t.Errorf("reset after a changed fixture: %q", got)
+	}
+	if err := a.Down(r.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Reset(p, repo, r.ID, nil); err != errNoLease {
+		t.Errorf("reset of a removed lease: %v", err)
+	}
+}
+
+// A snapshot path that holds no data (not the data directory of the service) is an error at build time, not a lease that
+// starts empty without saying so.
+func TestDockerGenericSnapshotOfAnEmptyDirectory(t *testing.T) {
+	a := testApp(t, 1)
+	if !a.D.ImageExists("redis:7-alpine") {
+		t.Skip("redis:7-alpine is not present")
+	}
+	p, repo := repoWith(t, `{"name":"selftest","services":{
+		"kv":{"kind":"generic","image":"redis:7-alpine","ports":{"main":6379},"snapshot":"/srv/nothing"}}}`)
+	if _, err := a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: time.Hour}); err == nil || !strings.Contains(err.Error(), "holds no file after the service ran") {
+		t.Fatalf("want the empty-directory error: %v", err)
+	}
+	if n := len(mine(a)); n != 0 {
+		t.Errorf("%d leases left", n)
+	}
+}
+
+// A generic snapshot build keeps its data on a named volume. One that a crashed build left is removed by gc once it has expired;
+// one that is still within its time is left alone.
+func TestDockerGCRemovesExpiredBuildVolumes(t *testing.T) {
+	a := testApp(t, 1)
+	old, fresh := fmt.Sprintf("agentbed-build-test-old-%d", os.Getpid()), fmt.Sprintf("agentbed-build-test-new-%d", os.Getpid())
+	t.Cleanup(func() { a.D.Run(30*time.Second, "volume", "rm", "-f", old, fresh) })
+	for name, exp := range map[string]time.Time{old: time.Now().Add(-time.Minute), fresh: time.Now().Add(time.Hour)} {
+		if _, err := a.D.Run(30*time.Second, "volume", "create", "--label", lRole+"=build", "--label", lExpires+"="+strconv.FormatInt(exp.Unix(), 10), name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a.ReapBuildVolumes(time.Now())
+	if _, err := a.D.Run(30*time.Second, "volume", "inspect", old); err == nil {
+		t.Error("the expired build volume must be removed")
+	}
+	if _, err := a.D.Run(30*time.Second, "volume", "inspect", fresh); err != nil {
+		t.Errorf("a build volume within its time must stay: %v", err)
+	}
+}
+
+// How a test suite uses reset: from inside `estol run`, between two test cases, on a lease that has a Postgres and a
+// generic snapshot service. Both go back to the golden data, on the same host ports, and the run goes on and ends with
+// the command's own exit code.
+func TestDockerResetInsideRunPostgresAndGeneric(t *testing.T) {
+	bin := buildBin(t)
+	a := testApp(t, 2)
+	if !a.D.ImageExists("redis:7-alpine") {
+		t.Skip("redis:7-alpine is not present: " + a.D.PullHint("redis:7-alpine"))
+	}
+	seed := `perl -MIO::Socket::INET -e '$s=IO::Socket::INET->new("127.0.0.1:$ENV{KV_PORT}") or die "connect"; print $s "SET k one\r\nSAVE\r\n"; $x=<$s>; $y=<$s>; die "reply $x $y" unless $y=~/^\+OK/'`
+	sb, _ := json.Marshal(seed)
+	_, repo := repoWith(t, `{"name":"selftest","services":{
+		"pg":{"kind":"postgres","init_sql_files":["testdata/init.sql"]},
+		"kv":{"kind":"generic","image":"redis:7-alpine","ports":{"main":6379},"snapshot":"/data","command":["redis-server","--appendonly","no"]}},
+		"migrate":[["sh","-c",`+string(sb)+`]],"key_paths":["testdata"],"env":{"KV_PORT":"{kv_port}"}}`)
+	sync := t.TempDir()
+	script := `T="$SYNC"; touch "$T/ready"; while [ ! -f "$T/go" ]; do sleep 0.2; done
+"$BIN" reset "$ESTOL_LEASE" >"$T/reset.out" 2>&1; echo $? >"$T/rc"; touch "$T/done"; while [ ! -f "$T/exit" ]; do sleep 0.2; done; exit 3`
+	c := exec.Command(bin, "run", "--", "sh", "-c", script)
+	c.Dir = repo
+	c.Env = append(append(os.Environ(), daemonEnv(a)...), "ESTOL_STATE="+t.TempDir(), "SYNC="+sync, "BIN="+bin)
+	var out strings.Builder
+	c.Stdout, c.Stderr = &out, &out
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- c.Wait() }()
+	t.Cleanup(func() { c.Process.Kill() })
+	exists := func(name string) bool { _, err := os.Stat(filepath.Join(sync, name)); return err == nil }
+	waitFor(t, 120*time.Second, func() bool { return exists("ready") })
+	ls := mine(a)
+	if len(ls) != 1 {
+		t.Fatalf("one lease expected: %+v\n%s", ls, out.String())
+	}
+	id := ls[0].ID
+	pg, kv := "agentbed-"+id+"-pg", "agentbed-"+id+"-kv"
+	ports := func() string {
+		l, _ := a.Find(id)
+		return fmt.Sprint(l.Svc["pg"].Ports, l.Svc["kv"].Ports)
+	}
+	before := ports()
+	psql(t, a, pg, "test-db", "insert into marker(who) values ('changed')")
+	if _, err := a.D.Run(30*time.Second, "exec", kv, "redis-cli", "set", "k", "changed"); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(sync, "go"), nil, 0o644)
+	waitFor(t, 180*time.Second, func() bool { return exists("done") })
+	if rc, _ := os.ReadFile(filepath.Join(sync, "rc")); strings.TrimSpace(string(rc)) != "0" {
+		b, _ := os.ReadFile(filepath.Join(sync, "reset.out"))
+		t.Fatalf("estol reset inside run: exit %q: %s", rc, b)
+	}
+	if got := psql(t, a, pg, "test-db", "select count(*), min(who) from marker"); got != "1|golden" {
+		t.Errorf("postgres after reset: %q", got)
+	}
+	if got := kvGet(t, a, kv, "k"); got != "one" {
+		t.Errorf("generic service after reset: %q", got)
+	}
+	if after := ports(); after != before {
+		t.Errorf("host ports changed by reset: %s -> %s", before, after)
+	}
+	os.WriteFile(filepath.Join(sync, "exit"), nil, 0o644)
+	select {
+	case err := <-exited:
+		if ee, ok := err.(*exec.ExitError); !ok || ee.ExitCode() != 3 {
+			t.Errorf("run must end with the command's own exit code (3): %v\n%s", err, out.String())
+		}
+	case <-time.After(60 * time.Second):
+		t.Fatal("run did not end")
+	}
+	if strings.Contains(out.String(), "LOST") {
+		t.Errorf("run reported a lost lease: %s", out.String())
+	}
+	if left := mine(a); len(left) != 0 {
+		t.Errorf("leases left: %+v", left)
+	}
+}
+
+// Postgres and MySQL leases have the golden data, and reset gives it back after a test changed it: a row added, a row
+// deleted, a table dropped and a database created. The host ports stay.
+func TestDockerResetPostgresAndMySQL(t *testing.T) {
+	a := testApp(t, 2)
+	for _, img := range []string{"mysql:8.4", "postgres:16-alpine"} {
+		if !a.D.ImageExists(img) {
+			t.Skipf("%s is not present: %s", img, a.D.PullHint(img))
+		}
+	}
+	p, repo := repoWith(t, `{"name":"selftest","services":{
+		"db":{"kind":"mysql","database":"app","databases":["app_e2e"],"init_sql_files":["testdata/mysql_init.sql"]},
+		"pg":{"kind":"postgres","init_sql_files":["testdata/init.sql"]}},"key_paths":["testdata"]}`)
+	r, err := a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pg, db := "agentbed-"+r.ID+"-pg", "agentbed-"+r.ID+"-db"
+	golden := func(when string) {
+		t.Helper()
+		if got := psql(t, a, pg, "test-db", "select count(*), min(who) from marker"); got != "1|golden" {
+			t.Errorf("%s: postgres marker: %q", when, got)
+		}
+		if got := mysqlOut(t, a, db, "app", "select count(*), min(who) from marker"); got != "1\tgolden" {
+			t.Errorf("%s: mysql marker: %q", when, got)
+		}
+		if got := mysqlOut(t, a, db, "app", "select count(*) from information_schema.schemata where schema_name = 'app_e2e'"); got != "1" {
+			t.Errorf("%s: mysql extra database app_e2e: %q", when, got)
+		}
+		if got := mysqlOut(t, a, db, "app", "select count(*) from information_schema.schemata where schema_name = 'scratch'"); got != "0" {
+			t.Errorf("%s: mysql database scratch must not exist: %q", when, got)
+		}
+	}
+	ports := func() string {
+		l, _ := a.Find(r.ID)
+		return fmt.Sprint(l.Svc["pg"].Ports, l.Svc["db"].Ports)
+	}
+	golden("after up")
+	before := ports()
+	for round, names := range [][]string{{"db"}, {"pg"}, nil} { // each alone, then both
+		psql(t, a, pg, "test-db", "insert into marker(who) values ('changed'); delete from marker where who = 'golden'")
+		psql(t, a, pg, "test-db", "create table if not exists scratch(x int)")
+		mysqlOut(t, a, db, "app", "insert into marker(who) values ('changed'); delete from marker where who = 'golden'; create database if not exists scratch")
+		done, err := a.Reset(p, repo, r.ID, names)
+		if err != nil {
+			t.Fatalf("round %d reset %v: %v", round, names, err)
+		}
+		want := len(names)
+		if want == 0 {
+			want = 2
+		}
+		if len(done) != want {
+			t.Errorf("round %d: reset %v returned %v", round, names, done)
+		}
+		// a service that was not named keeps the changes: reset touches only what it was asked to
+		switch fmt.Sprint(names) {
+		case "[db]":
+			if got := psql(t, a, pg, "test-db", "select count(*), min(who) from marker"); got != "1|changed" {
+				t.Errorf("reset of db alone must leave postgres as it was: %q", got)
+			}
+			psql(t, a, pg, "test-db", "delete from marker; insert into marker(who) values ('golden'); drop table scratch")
+			if got := mysqlOut(t, a, db, "app", "select count(*), min(who) from marker"); got != "1\tgolden" {
+				t.Errorf("reset of db: %q", got)
+			}
+		case "[pg]":
+			if got := mysqlOut(t, a, db, "app", "select count(*), min(who) from marker"); got != "1\tchanged" {
+				t.Errorf("reset of pg alone must leave mysql as it was: %q", got)
+			}
+			mysqlOut(t, a, db, "app", "delete from marker; insert into marker(who) values ('golden'); drop database scratch")
+		default:
+			golden("after reset of both")
+		}
+	}
+	if after := ports(); after != before {
+		t.Errorf("host ports changed by reset: %s -> %s", before, after)
+	}
+	golden("at the end")
 }

@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -135,7 +137,7 @@ func TestRunHostKillsTheWholeTreeOnInterrupt(t *testing.T) {
 // processEnded waits up to 5 s for a process to end: kill(pid, 0) fails, or it is a zombie that init has not reaped yet
 // (a moment under load; for ever in a container without an init process). A process that is really alive after 5 s is not.
 func processEnded(pid int) bool {
-	for i := 0; i < 50; i++ {
+	for range 50 {
 		if syscall.Kill(pid, 0) != nil {
 			return true
 		}
@@ -256,7 +258,7 @@ func TestFreePortAvoidsUsed(t *testing.T) {
 			used[p] = true
 		}
 	}
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		if p, err := freePortIn(used, lo, 10); err != nil || (p != lo+3 && p != lo+7) {
 			t.Fatalf("got %d %v", p, err)
 		}
@@ -627,9 +629,7 @@ func TestLegacyProfileIsServicesPgAndRedis(t *testing.T) {
 	hp := map[string]map[int]int{"pg": {5432: 41002}, "redis": {6379: 41003}}
 	env := map[string]string{}
 	for _, s := range old.Svcs {
-		for k, v := range s.agentEnv(hp[s.Name]) {
-			env[k] = v
-		}
+		maps.Copy(env, s.agentEnv(hp[s.Name]))
 	}
 	for k, v := range map[string]string{"ESTOL_PG_PORT": "41002", "ESTOL_PG_DSN": "postgres://u:p@127.0.0.1:41002/d?sslmode=disable", "ESTOL_REDIS_ADDR": "127.0.0.1:41003"} {
 		if env[k] != v {
@@ -654,7 +654,7 @@ func TestServiceProfileErrors(t *testing.T) {
 		`{"name":"x","services":{"g":{"kind":"generic","image":"a","ports":{"a":1},"tmpfs":["r"]}}}`: "tmpfs path",
 		`{"name":"x","services":{"pg":{"kind":"postgres"}},"pg_image":"postgres:15"}`:                "services together with pg_image",
 		`{"name":"x","services":{"pg":{"kind":"postgres"}},"env":{"A":"{db_port}"}}`:                 "unknown placeholder",
-		`{"name":"x","services":{"c":{"kind":"redis"}},"migrate":[["x"]],"key_paths":["a"]}`:         "needs a postgres or mysql",
+		`{"name":"x","services":{"c":{"kind":"redis"}},"migrate":[["x"]],"key_paths":["a"]}`:         "needs a service with a golden image",
 		`{"name":"x","services":{"m":{"kind":"mysql","user":"a b"}}}`:                                "user must match",
 	}
 	for body, want := range bad {
@@ -668,24 +668,24 @@ func TestServiceProfileErrors(t *testing.T) {
 func TestParsePSNewAndOlderLeases(t *testing.T) {
 	line := func(f ...string) string { return strings.Join(f, "|") }
 	v2 := func(name, state, ports, lease, svc string) string {
-		return line(name, "", "", "", "", "", "", "", "", state, ports, lease, svc, "db,mail", "1900000000", "77", "41010,41011", "shop", "1800000000")
+		return line(name, "", "", "", "", "", "", "", "", state, ports, lease, svc, "db,mail", "1900000000", "77", "41010,41011", "shop", "1800000000", "742", "")
 	}
 	out := strings.Join([]string{
 		strings.Replace(v2("agentbed-aaaa1111-db", "running", "127.0.0.1:41001->3306/tcp", "aaaa1111", "db"), "agentbed-aaaa1111-db||", "agentbed-aaaa1111-db|build|", 1), // inherited role=build
 		v2("agentbed-aaaa1111-mail", "running", "127.0.0.1:41002->1025/tcp, 127.0.0.1:41003->8025/tcp", "aaaa1111", "mail"),
 		// a lease of the version before services: containers pg and redis, the flag only on pg
-		line("agentbed-bbbb2222-pg", "pg", "bbbb2222", "1900000000", "55", "41020", "old", "1800000000", "1", "running", "127.0.0.1:41021->5432/tcp", "", "", "", "", "", "", "", ""),
-		line("agentbed-bbbb2222-redis", "redis", "bbbb2222", "1900000000", "", "", "old", "1800000000", "", "exited", "", "", "", "", "", "", "", "", ""),
-		line("agentbed-build-0123456789ab-pg", "build", "", "1900000000", "", "", "", "", "", "running", "", "", "", "", "", "", "", "", ""),
-		line("agentbed-cccc3333-redis", "redis", "cccc3333", "1900000000", "", "", "old", "1800000000", "", "running", "", "", "", "", "", "", "", "", ""), // only redis left
-		line("agentbed-notours", "", "", "", "", "", "", "", "", "running", "", "", "", "", "", "", "", "", ""),
+		line("agentbed-bbbb2222-pg", "pg", "bbbb2222", "1900000000", "55", "41020", "old", "1800000000", "1", "running", "127.0.0.1:41021->5432/tcp", "", "", "", "", "", "", "", "", "", ""),
+		line("agentbed-bbbb2222-redis", "redis", "bbbb2222", "1900000000", "", "", "old", "1800000000", "", "exited", "", "", "", "", "", "", "", "", "", "", ""),
+		line("agentbed-build-0123456789ab-pg", "build", "", "1900000000", "", "", "", "", "", "running", "", "", "", "", "", "", "", "", "", "", ""),
+		line("agentbed-cccc3333-redis", "redis", "cccc3333", "1900000000", "", "", "old", "1800000000", "", "running", "", "", "", "", "", "", "", "", "", "", ""), // only redis left
+		line("agentbed-notours", "", "", "", "", "", "", "", "", "running", "", "", "", "", "", "", "", "", "", "", ""),
 	}, "\n")
 	leases, builds := parsePS(out)
 	if len(leases) != 3 || len(builds) != 1 {
 		t.Fatalf("got %d leases %d builds: %+v", len(leases), len(builds), leases)
 	}
 	a := leases[0]
-	if a.ID != "aaaa1111" || a.Profile != "shop" || a.OwnerPID != 77 || len(a.Ports) != 2 || len(a.Want) != 2 || a.Legacy {
+	if a.ID != "aaaa1111" || a.Profile != "shop" || a.OwnerPID != 77 || len(a.Ports) != 2 || len(a.Want) != 2 || a.Legacy || a.Weight != 742 {
 		t.Fatalf("v2 lease: %+v", a)
 	}
 	if a.Svc["mail"].Ports[1025] != 41002 || a.Svc["mail"].Ports[8025] != 41003 || a.Svc["db"].Ports[3306] != 41001 {
@@ -698,7 +698,7 @@ func TestParsePSNewAndOlderLeases(t *testing.T) {
 		t.Fatalf("hostPorts: %v", got)
 	}
 	b := leases[1]
-	if !b.Legacy || b.ID != "bbbb2222" || len(b.Want) != 2 || b.OwnerPID != 55 || b.Svc["pg"].Ports[5432] != 41021 || b.state() != "redis is exited" {
+	if !b.Legacy || b.ID != "bbbb2222" || len(b.Want) != 2 || b.OwnerPID != 55 || b.Svc["pg"].Ports[5432] != 41021 || b.state() != "redis is exited" || b.Weight != 0 {
 		t.Fatalf("older lease: %+v state %s", b, b.state())
 	}
 	if c := leases[2]; !c.Legacy || c.problem() == "" {
@@ -754,19 +754,80 @@ func TestLeaseWeightScalesWithServiceMemory(t *testing.T) {
 
 // Every profile shipped under examples/ must keep loading, and postgres-redis.json (the older pg_* spelling) must keep
 // becoming the two services pg and redis.
+// The budgets of the running leases count, not only the budget of the new one: two light leases left no room for a heavy
+// one that fitted, and light ones were let in beside heavy ones that had taken the memory.
+func TestAdmissionAddsUpBudgets(t *testing.T) {
+	of := func(w ...int) (ls []Lease) {
+		for _, x := range w {
+			ls = append(ls, Lease{Weight: x})
+		}
+		return
+	}
+	a := &App{VMMiB: 16087, MaxLeases: maxAutoLeases} // 15487 MiB for leases
+	for _, c := range []struct {
+		name    string
+		running []Lease
+		weight  int
+		ok      bool
+	}{
+		{"heavy beside two light", of(400, 400), 7314, true},
+		{"second heavy", of(7314), 7314, true},
+		{"third heavy", of(7314, 7314), 7314, false},
+		{"light beside two heavy", of(7314, 7314), 400, true},
+		{"second light beside two heavy", of(7314, 7314, 400), 400, true},
+		{"third light beside two heavy", of(7314, 7314, 400, 400), 400, false},
+		{"exactly full", of(15087), 400, true},
+		{"one MiB over", of(15088), 400, false},
+		{"alone, larger than the VM", nil, 99999, true},
+		{"beside one larger than the VM", of(99999), 400, false},
+		{"older binary: no weight counts as the smallest", of(15000, 0), 400, false},
+		{"older binaries with room", of(0, 0, 0), 400, true},
+		{"twelve light", of(400, 400, 400, 400, 400, 400, 400, 400, 400, 400, 400, 400), 400, false},
+	} {
+		if why := a.refusal(c.running, c.weight); (why == "") != c.ok {
+			t.Errorf("%s: admitted must be %v, got %q", c.name, c.ok, why)
+		}
+	}
+	if why := a.refusal(of(7314, 7314), 7314); !strings.Contains(why, "7314 MiB") || !strings.Contains(why, "14628 of the 15487 MiB") {
+		t.Errorf("the refusal must give the numbers: %q", why)
+	}
+
+	// ESTOL_MAX counts leases and nothing else; without the VM's memory there is only the count
+	for _, b := range []*App{{VMMiB: 2048, MaxLeases: 3, MaxFixed: true}, {MaxLeases: 3}} {
+		if b.refusal(of(9999, 9999), 9999) != "" || b.refusal(of(1, 1, 1), 1) == "" {
+			t.Errorf("%+v must admit exactly 3 leases of any size", b)
+		}
+	}
+
+	// leases of one profile: as many as before budgets were added up
+	for _, vm := range []int{100, 700, 1959, 2048, 4096, 5900, 16087, 64000} {
+		for _, w := range []int{400, 742, 1142, 7314} {
+			a, n := &App{VMMiB: vm, MaxLeases: maxAutoLeases}, 0
+			var ls []Lease
+			for a.refusal(ls, w) == "" {
+				ls = append(ls, of(w)...)
+				n++
+			}
+			if n != defaultMaxFor(vm, w) {
+				t.Errorf("VM %d MiB, budget %d: %d leases, want %d", vm, w, n, defaultMaxFor(vm, w))
+			}
+		}
+	}
+}
+
 func TestExampleProfilesLoad(t *testing.T) {
 	files, _ := filepath.Glob("examples/*.json")
 	if len(files) < 3 {
 		t.Fatalf("examples: %v", files)
 	}
-	files = append(files, filepath.Join("examples", "quickstart", ".estol.json"))
+	files = append(files, filepath.Join("examples", "quickstart", ".estol.json"), filepath.Join("examples", "compose", ".estol.json"))
 	for _, f := range files {
 		p, _, err := LoadProfile(f, ".")
 		if err != nil {
 			t.Errorf("%s: %v", f, err)
 			continue
 		}
-		if len(p.Svcs) == 0 {
+		if len(p.Svcs) == 0 && p.Compose == nil {
 			t.Errorf("%s: no services", f)
 		}
 		if filepath.Base(f) == "postgres-redis.json" {
@@ -1084,5 +1145,179 @@ func TestUntrustedProfile(t *testing.T) {
 	}
 	if pr, _, err := LoadProfile(p, d); err != nil || pr.Name != "shared" {
 		t.Fatalf("the same file named with --profile loads: %+v %v", pr, err)
+	}
+}
+
+// A golden key decides whether a built image is reused. It must not change when estol gains a field: every existing
+// profile would rebuild its images, once, for nothing. These values were taken from v0.1.0.
+func TestGoldenKeyDoesNotChangeForExistingProfiles(t *testing.T) {
+	d := t.TempDir()
+	write(t, d, "migrations/001.sql", "create table a();")
+	write(t, d, "db/init.sql", "create table b();")
+	for _, c := range []struct{ profile, want string }{
+		{`{"name":"k","key_paths":["migrations"]}`, "4cdf21c2ae36f2d8940db174021fa60f6c9666b5734822a8d66e35c8cee47fdf"},
+		{`{"name":"k","key_paths":["migrations"],"services":{"pg":{"kind":"postgres","init_sql_files":["db/init.sql"],"databases":["x"]},"db":{"kind":"mysql"},"cache":{"kind":"redis"},"mc":{"kind":"generic","image":"memcached:alpine","ports":{"main":11211}}},"env":{"A":"{pg_url}"}}`, "11201b789d34964474d6e1b9d181f3e39ed76d700550711fe09dac734379da5b"},
+	} {
+		p := loadJSON(t, d, c.profile)
+		got, err := GoldenKey(p, d, map[string]string{"pg": "sha256:img", "db": "sha256:img2"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != c.want {
+			t.Errorf("golden key of %s changed:\n got %s\nwant %s", c.profile, got, c.want)
+		}
+	}
+}
+
+const snapProfile = `{"name":"x","key_paths":["fixtures"],"migrate":[["sh","-c","true"]],"services":{
+	"mongo":{"kind":"generic","image":"mongo:7","memory":"1g","ports":{"main":27017},"snapshot":"/data/db","env":{"B":"2","A":"1"},"command":["mongod","--bind_ip_all"],"tmpfs":["/tmp"]},
+	"cache":{"kind":"redis"}}}`
+
+func TestGenericSnapshotProfile(t *testing.T) {
+	d := t.TempDir()
+	write(t, d, "fixtures/a.js", "1")
+	p := loadJSON(t, d, snapProfile)
+	snap := p.snapshotSvcs()
+	if len(snap) != 1 || snap[0].Name != "mongo" || snap[0].dataDir() != "/data/db" {
+		t.Fatalf("snapshot services: %+v", snap)
+	}
+	// the data directory and a fixture file are part of what the golden image contains
+	k1, err := GoldenKey(p, d, map[string]string{"mongo": "sha256:a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if k2, _ := GoldenKey(p, d, map[string]string{"mongo": "sha256:b"}); k2 == k1 {
+		t.Fatal("a new image must change the key")
+	}
+	write(t, d, "fixtures/a.js", "2")
+	if k3, _ := GoldenKey(p, d, map[string]string{"mongo": "sha256:a"}); k3 == k1 {
+		t.Fatal("a changed fixture must change the key")
+	}
+	bad := map[string]string{
+		`{"name":"x","services":{"c":{"kind":"redis","snapshot":"/data"}}}`:                                                                     "snapshot does not apply to kind redis",
+		`{"name":"x","services":{"g":{"kind":"generic","image":"m:1","ports":{"a":1},"snapshot":"data"}}}`:                                      "absolute path",
+		`{"name":"x","services":{"g":{"kind":"generic","image":"m:1","ports":{"a":1},"snapshot":"/"}}}`:                                         "absolute path",
+		`{"name":"x","services":{"g":{"kind":"generic","image":"m:1","ports":{"a":0},"snapshot":"/data"}}}`:                                     "port \"a\" is 0",
+		`{"name":"x","services":{"g":{"kind":"generic","image":"m:1","ports":{"a":1},"snapshot":"/data","tmpfs":["/data/sub"]}}}`:               "snapshot directory",
+		`{"name":"x","key_paths":["a"],"migrate":[["x"]],"services":{"g":{"kind":"generic","image":"m:1","ports":{"a":1}}}}`:                    "needs a service with a golden image",
+		`{"name":"x","key_paths":["a"],"migrate":[["x"]],"services":{"g":{"kind":"generic","image":"m:1","ports":{"a":1},"snapshot":"/data"}}}`: "",
+	}
+	for body, want := range bad {
+		_, _, err := LoadProfile(write(t, d, "bad.json", body), d)
+		if want == "" {
+			if err != nil {
+				t.Errorf("%s: %v", body, err)
+			}
+			continue
+		}
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: want error containing %q, got %v", body, want, err)
+		}
+	}
+}
+
+func TestRunArgsGenericSnapshot(t *testing.T) {
+	d := t.TempDir()
+	write(t, d, "fixtures/a.js", "1")
+	p := loadJSON(t, d, snapProfile)
+	s := p.Svcs[0]
+	if s.Name != "mongo" {
+		s = p.Svcs[1]
+	}
+	s.entry, s.cmd = []string{"docker-entrypoint.sh"}, []string{"mongod"}
+	join := func(a []string) string { return strings.Join(a, " ") }
+	got := join(runArgs(s, "n", "gold", "999:998", []string{"l=1"}, []string{"/other"}))
+	for _, want := range []string{"--user 999:998", "--entrypoint sh", "--memory 1g", "--tmpfs /data/db:rw,uid=999,gid=998,mode=700,size=832m", "--tmpfs /tmp",
+		"--tmpfs /other:rw,size=832m", "-e A=1 -e B=2", "-p 127.0.0.1::27017", "--label l=1",
+		"gold -c cp -a /golden/. /data/db/ && exec 'docker-entrypoint.sh' 'mongod' '--bind_ip_all'"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("%q missing from %s", want, got)
+		}
+	}
+	// without command the image's own cmd runs; a reset gives the host port back
+	s.Command = nil
+	s.pin = map[int]int{27017: 35286}
+	got = join(runArgs(s, "n", "gold", "999:998", nil, nil))
+	if !strings.HasSuffix(got, "exec 'docker-entrypoint.sh' 'mongod'") || !strings.Contains(got, "-p 127.0.0.1:35286:27017") {
+		t.Errorf("image cmd and pinned port: %s", got)
+	}
+}
+
+func TestGenericBuildArgs(t *testing.T) {
+	d := t.TempDir()
+	write(t, d, "fixtures/a.js", "1")
+	p := loadJSON(t, d, snapProfile)
+	s := p.Svcs[0]
+	if s.Name != "mongo" {
+		s = p.Svcs[1]
+	}
+	got := strings.Join(genericBuildArgs(s, "agentbed-build-k-mongo", "99", []string{"/v"}), " ")
+	for _, want := range []string{"--memory 1g", "-v agentbed-build-k-mongo:/data/db", "--label agentbed.role=build", "--label agentbed.expires=99",
+		"-p 127.0.0.1::27017", "--tmpfs /tmp", "--tmpfs /v", "-e A=1 -e B=2", "mongo:7 mongod --bind_ip_all"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("%q missing from %s", want, got)
+		}
+	}
+	if strings.Contains(got, "--entrypoint") {
+		t.Errorf("the build runs the image's own entrypoint: %s", got)
+	}
+}
+
+func TestCopyResultAndStoppedCleanly(t *testing.T) {
+	d := t.TempDir()
+	p := loadJSON(t, d, `{"name":"x","services":{"g":{"kind":"generic","image":"m:1","memory":"512m","ports":{"a":1},"snapshot":"/data"}}}`)
+	s := p.Svcs[0]
+	for out, want := range map[string]string{
+		"EMPTY":        "holds no file",
+		"BIG 512000":   "500 MiB and does not fit the tmpfs of a lease (320 MiB",
+		"garbage":      "cannot read the owner and size",
+		"x:y 5":        "cannot read the owner and size",
+		"999:998 2048": "",
+	} {
+		owner, size, err := copyResult(s, out)
+		if want == "" {
+			if err != nil || owner != "999:998" || size != 2 {
+				t.Errorf("%q: %q %d %v", out, owner, size, err)
+			}
+		} else if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%q: want error containing %q, got %v", out, want, err)
+		}
+	}
+	for _, c := range []struct {
+		kind, st string
+		ok       bool
+	}{
+		{"generic", "false 0", true}, {"generic", "false 143", true}, {"generic", "true 137", false}, {"generic", "false 137", false}, {"generic", "true 143", false},
+		{"postgres", "false 0", true}, {"postgres", "false 143", false}, {"mysql", "true 0", false}, {"generic", "", false},
+	} {
+		if got := stoppedCleanly(c.kind, c.st); got != c.ok {
+			t.Errorf("stoppedCleanly(%s, %q) = %v", c.kind, c.st, got)
+		}
+	}
+}
+
+func TestSnapshotFieldIsRefusedWhereItMeansNothing(t *testing.T) {
+	d := t.TempDir()
+	bad := map[string]string{
+		`{"name":"x","services":{"p":{"kind":"postgres","snapshot":"/data"}}}`:                                                "snapshot does not apply to kind postgres",
+		`{"name":"x","services":{"p":{"kind":"mysql","snapshot":"/data"}}}`:                                                   "snapshot does not apply to kind mysql",
+		`{"name":"x","services":{"g":{"kind":"generic","image":"m:1","ports":{"a":1},"snapshot":"/data","tmpfs":["/data"]}}}`: "snapshot directory",
+		`{"name":"x","services":{"g":{"kind":"generic","image":"m:1","ports":{"a":1},"snapshot":"/data/db/"}}}`:               "path.Clean",
+		`{"name":"x","services":{"g":{"kind":"generic","image":"m:1","ports":{"a":1},"snapshot":"/data/./db"}}}`:              "path.Clean",
+		`{"name":"x","services":{"g":{"kind":"generic","image":"m:1","ports":{"a":1},"snapshot":"/data/.."}}}`:                "path.Clean",
+		`{"name":"x","services":{"g":{"kind":"generic","image":"m:1","ports":{"a":1},"snapshot":"//"}}}`:                      "path.Clean",
+	}
+	for body, want := range bad {
+		if _, _, err := LoadProfile(write(t, d, "bad.json", body), d); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: want error containing %q, got %v", body, want, err)
+		}
+	}
+}
+
+// portOrder: the number the profile gives first (0 = "pick" first), then the name.
+func TestPortOrder(t *testing.T) {
+	got := portOrder(map[string]int{"web": 8080, "b": 0, "a": 0, "admin": 3000})
+	if want := []string{"a", "b", "admin", "web"}; !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
 	}
 }
