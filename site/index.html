@@ -541,7 +541,7 @@ postgres://admin:admin@127.0.0.1:35006/app?sslmode=disable
 <section class="alt" id="data" aria-labelledby="d-h">
   <div class="wrap">
     <h2 id="d-h">Load the data once, not in every run.</h2>
-    <p class="lede">Tests that need a full MongoDB spend their first seconds filling it. Name its data directory as a <code>snapshot</code>, and estol loads the data once, keeps it as an image, and starts every run from a copy.</p>
+    <p class="lede">Tests that need a full MongoDB or Elasticsearch spend their first seconds filling it. Name its data directory as a <code>snapshot</code>, and estol loads the data once, keeps it as an image, and starts every run from a copy.</p>
     <div class="terms own">
       <div class="card">
         <div class="card-h"><h3>Time until the data is there</h3><button class="tbl-btn" type="button" aria-pressed="false" data-tbl="data">Table</button></div>
@@ -550,13 +550,13 @@ postgres://admin:admin@127.0.0.1:35006/app?sslmode=disable
         <div id="c-data"></div>
       </div>
       <ul class="clash">
-        <li><b>MongoDB</b><span>Starts in under a second, so loading is most of the wait. The more data you have, the more you save.</span></li>
-        <li><b>Elasticsearch</b><span>Saves about a second. The rest is Elasticsearch starting up, and a snapshot can't shorten that.</span></li>
-        <li><b>No data</b><span>Nothing to save. An empty MongoDB takes 0.75&nbsp;s with estol and 0.67&nbsp;s with plain <code>docker run</code>.</span></li>
-        <li><b>Reset</b><span><code>estol reset</code> brings 400,000 documents back in 1.14&nbsp;s, on the same port.</span></li>
+        <li><b>MongoDB</b><span>Starts in under a second, so most of the wait was loading.</span></li>
+        <li><b>Elasticsearch</b><span>Needs 6 to 8&nbsp;s to start, and a snapshot can't shorten that. Loading 2 million documents adds about 26&nbsp;s, and that part goes away.</span></li>
+        <li><b>Little data</b><span>Little to save. With 25,000 documents, Elasticsearch gains about a second. An empty MongoDB takes 0.75&nbsp;s with estol, and 0.67&nbsp;s with plain <code>docker run</code>.</span></li>
+        <li><b>Reset</b><span><code>estol reset</code> brings 400,000 MongoDB documents back in 1.14&nbsp;s, on the same port.</span></li>
       </ul>
     </div>
-    <p class="cap">Medians, one at a time, with data made up for the test. The image is built once, and again when your fixtures change: 19.70&nbsp;s, 7.02&nbsp;s and 11.77&nbsp;s, in the order of the chart. For 2 million documents, the loading time was measured a day before the snapshot, on a quieter machine; on the busier day loading took longer. <a href="https://github.com/tzeelab/estol/blob/main/docs/services.md#loading-in-every-run-against-a-snapshot-2026-12-24-v020">All runs and the method</a></p>
+    <p class="cap">Medians, one at a time, with data made up for the test. The image is built once, and again when your fixtures change: 19.70&nbsp;s, 7.02&nbsp;s, 40.56&nbsp;s and 16.94&nbsp;s, in the order of the chart. Elasticsearch was loaded by one client. The 10.32&nbsp;s for MongoDB was measured a day before its snapshot, on a quieter machine; on the busier day loading took longer. <a href="https://github.com/tzeelab/estol/blob/main/docs/services.md#loading-in-every-run-against-a-snapshot-2026-12-24-v020">All runs and the method</a></p>
   </div>
 </section>
 
@@ -816,10 +816,11 @@ cd estol &amp;&amp; go build -o estol .</pre><p>Standard library only, so there 
    {"svc":"Postgres","fresh":{"v":"0.73","lo":"0.73","hi":"0.77"},"lease":{"v":"0.41","lo":"0.30","hi":"0.44"}},
    {"svc":"MySQL 8.4","fresh":{"v":"4.21","lo":"4.19","hi":"4.27"},"lease":{"v":"0.56","lo":"0.56","hi":"0.60"}},
    {"svc":"Redis","fresh":{"v":"0.13","lo":"0.12","hi":"0.14"},"lease":{"v":"0.25","lo":"0.23","hi":"0.26"}}]},
- "data":{"unit":"s","max":12,"step":2,"groups":[
+ "data":{"unit":"s","max":35,"step":5,"groups":[
    {"svc":"MongoDB","sub":"2 million documents","fresh":{"v":"10.32","lo":"10.28","hi":"10.56","n":"3"},"lease":{"v":"1.16","lo":"0.97","hi":"1.53","n":"5"}},
    {"svc":"MongoDB","sub":"400,000 documents","fresh":{"v":"2.96","lo":"2.94","hi":"3.06","n":"5"},"lease":{"v":"0.97","lo":"0.96","hi":"1.04","n":"5"}},
-   {"svc":"Elasticsearch","sub":"25,000 documents","fresh":{"v":"7.92","lo":"7.66","hi":"9.01","n":"5"},"lease":{"v":"6.86","lo":"6.50","hi":"7.19","n":"5"}}]},
+   {"svc":"Elasticsearch","sub":"2 million documents","fresh":{"v":"33.83","lo":"33.68","hi":"34.23","n":"3"},"lease":{"v":"8.04","lo":"7.47","hi":"8.08","n":"3"}},
+   {"svc":"Elasticsearch","sub":"500,000 documents","fresh":{"v":"14.45","lo":"13.55","hi":"15.21","n":"5"},"lease":{"v":"6.64","lo":"6.30","hi":"7.43","n":"5"}}]},
  "ten":{"unit":"s","max":600,"step":100,"rows":[
    {"k":"Ten at once","sub":"measured, 3 rounds","v":"99.7","lo":"97.6","hi":"99.7","hl":true},
    {"k":"One after another","sub":"computed, not measured","v":"460","comp":true}]}
