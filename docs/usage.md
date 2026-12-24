@@ -78,7 +78,7 @@ JSON
 - **Checked once in CI, not otherwise used:** native Docker on Linux. The unit tests pass on Ubuntu and macOS runners, and the tests that need a daemon passed once on an Ubuntu runner of GitHub Actions (about 70 s; four tests for heavier services were skipped because their images were not pulled). They run nightly from then on, best effort, and may fail without failing the build.
 - **Untested:** Docker Desktop, OrbStack, Intel Macs, and Linux with a remote or rootless daemon. CI cross-builds linux/amd64, linux/arm64, darwin/amd64 and darwin/arm64.
 - **Windows is not supported** (estol uses file locks and process groups). Use WSL2, also untested.
-- To build: Go 1.23 or newer (`go.mod` says 1.23; CI tests 1.23, 1.24 and the current stable release on Linux and macOS). Go 1.22 is not supported and not tested: on a current macOS runner a `go test -race` binary built with Go 1.22 was killed by `dyld` ("missing LC_UUID load command"); a plain build with it was not tried.
+- To build: Go 1.27 or newer (`go.mod` says 1.27). The `ci` workflow builds and tests with the Go version in `go.mod`, on Linux (with `-race`) and on macOS; an older Go is not tested. The nightly `docker` workflow and the release build use the current stable Go.
 
 ## Security
 

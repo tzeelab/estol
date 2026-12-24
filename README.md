@@ -58,7 +58,7 @@ So estol is not faster than a good harness of your own. It is that harness, alre
 
 ## Quickstart
 
-You need a `docker` CLI, a Docker daemon on the same machine, and Go 1.23 or newer.
+You need a `docker` CLI, a Docker daemon on the same machine, and Go 1.27 or newer.
 
 ```sh
 # 1. pull the images (estol never pulls them for you)
