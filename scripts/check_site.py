@@ -62,9 +62,10 @@ for i, sc in enumerate(data["scenarios"]):
         for r in sc[key]["rows"]:
             if "v" in r and not has_pair(r["v"], sc[key]["unit"]):
                 problems.append(f"data scenarios[{i}].{key}: {r['v']} {sc[key]['unit']} is not in the sources with that unit")
-for g in data["start"]["groups"]:
-    for k in ("fresh", "lease"):
-        if not has_pair(g[k]["v"], "s"): problems.append(f"data start {g['svc']} {k}: {g[k]['v']} s is not in the sources")
+for part in ("start", "data"):
+    for g in data[part]["groups"]:
+        for k in ("fresh", "lease"):
+            if not has_pair(g[k]["v"], "s"): problems.append(f"data {part} {g['svc']} {k}: {g[k]['v']} s is not in the sources")
 for r in data["ten"]["rows"]:
     if not has_pair(r["v"], "s"): problems.append(f"data ten: {r['v']} s is not in the sources")
 

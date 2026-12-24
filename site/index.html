@@ -204,7 +204,7 @@ nav a:hover{color:var(--ink)}
 .term pre{margin:0;padding:18px;white-space:pre-wrap;overflow-wrap:anywhere;font:400 .74rem/1.75 var(--mono);tab-size:2;flex:1}
 .term .k{color:#A9C1DA}.term .s{color:#F0CF8E}.term .p{color:var(--accent)}.term .o{color:var(--ink-2)}
 .own{gap:clamp(28px,4vw,52px);align-items:center;margin-top:44px}
-@media (min-width:921px){.own{grid-template-columns:minmax(0,1.24fr) minmax(0,1fr)}.own pre{font-size:.67rem}.own .clash li{grid-template-columns:112px minmax(0,1fr)}}
+@media (min-width:921px){.own{grid-template-columns:minmax(0,1.24fr) minmax(0,1fr)}.own pre{font-size:.67rem}#data .own{grid-template-columns:minmax(0,1.1fr) minmax(0,1fr)}#data .clash li{grid-template-columns:124px minmax(0,1fr)}.own .clash li{grid-template-columns:112px minmax(0,1fr)}}
 .cap{font-size:.88rem;line-height:1.5;color:var(--ink-2);margin:16px 0 0;max-width:92ch}
 
 /* ---- features ---- */
@@ -431,7 +431,7 @@ footer{padding:34px 0 44px;background:#12304A!important}
       <li><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-apachekafka"/></svg><b>Kafka 3.9</b><span>3.26&nbsp;s</span></li>
       <li><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-elasticsearch"/></svg><b>Elasticsearch</b><span>6 to 7&nbsp;s</span></li>
     </ul>
-    <p class="small">Postgres and MySQL arrive with your schema already in them. Everything else, including any other Docker image, starts empty unless you give it a <a href="#features">snapshot</a>. Medians, one at a time.</p>
+    <p class="small">Postgres and MySQL arrive with your schema already in them. Everything else, including any other Docker image, starts empty unless you give it a <a href="#data">snapshot</a>. Medians, one at a time.</p>
   </div>
 </div>
 
@@ -538,7 +538,29 @@ postgres://admin:admin@127.0.0.1:35006/app?sslmode=disable
   </div>
 </section>
 
-<section class="alt" id="features" aria-labelledby="f-h">
+<section class="alt" id="data" aria-labelledby="d-h">
+  <div class="wrap">
+    <h2 id="d-h">Load the data once, not in every run.</h2>
+    <p class="lede">Tests that need a full MongoDB spend their first seconds filling it. Name its data directory as a <code>snapshot</code>, and estol loads the data once, keeps it as an image, and starts every run from a copy.</p>
+    <div class="terms own">
+      <div class="card">
+        <div class="card-h"><h3>Time until the data is there</h3><button class="tbl-btn" type="button" aria-pressed="false" data-tbl="data">Table</button></div>
+        <p class="sub">Lower is better</p>
+        <div class="legend" aria-hidden="true"><span><i style="background:var(--gray)"></i>load it in every run</span><span><i style="background:var(--accent)"></i>estol, from a snapshot</span></div>
+        <div id="c-data"></div>
+      </div>
+      <ul class="clash">
+        <li><b>MongoDB</b><span>Starts in under a second, so loading is most of the wait. The more data you have, the more you save.</span></li>
+        <li><b>Elasticsearch</b><span>Saves about a second. The rest is Elasticsearch starting up, and a snapshot can't shorten that.</span></li>
+        <li><b>No data</b><span>Nothing to save. An empty MongoDB takes 0.75&nbsp;s with estol and 0.67&nbsp;s with plain <code>docker run</code>.</span></li>
+        <li><b>Reset</b><span><code>estol reset</code> brings 400,000 documents back in 1.14&nbsp;s, on the same port.</span></li>
+      </ul>
+    </div>
+    <p class="cap">Medians, one at a time, with data made up for the test. The image is built once, and again when your fixtures change: 19.70&nbsp;s, 7.02&nbsp;s and 11.77&nbsp;s, in the order of the chart. For 2 million documents, the loading time was measured a day before the snapshot, on a quieter machine; on the busier day loading took longer. <a href="https://github.com/tzeelab/estol/blob/main/docs/services.md#loading-in-every-run-against-a-snapshot-2026-12-24-v020">All runs and the method</a></p>
+  </div>
+</section>
+
+<section id="features" aria-labelledby="f-h">
   <div class="wrap">
     <h2 id="f-h">The test harness you don't have to write.</h2>
     <p class="lede">You could build this yourself, and a good hand-written harness is just as fast. These are the parts you would then have to maintain.</p>
@@ -547,7 +569,7 @@ postgres://admin:admin@127.0.0.1:35006/app?sslmode=disable
       <article><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 6 5 5-5 5M12 18h8"/></svg><h3>Any language, any command</h3><p>estol wraps the command from outside. There is nothing to import into your tests.</p></article>
       <article><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5"/></svg><h3>Cleans up after a crash</h3><p>If an agent is killed, a later run finds its containers by their labels and removes them.</p></article>
       <article><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 17a8 8 0 1 1 16 0M12 17l4-5M3 20h18"/></svg><h3>Knows when the machine is full</h3><p>Each lease counts by the memory it needs. When the next one doesn't fit, it fails at once, or waits its turn with <code>--wait</code>.</p></article>
-      <article><svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="6" rx="7" ry="3"/><path d="M5 6v12c0 1.700 3.100 3 7 3s7-1.300 7-3V6M5 12c0 1.700 3.100 3 7 3s7-1.300 7-3"/></svg><h3>Data, not only a schema</h3><p>Load MongoDB, Elasticsearch or Redis once and keep it as a <code>snapshot</code>. MongoDB with 332&nbsp;MiB of files is ready in about a second.</p></article>
+      <article><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.500" cy="10.500" r="6.500"/><path d="m15.500 15.500 5 5M7.800 10.600l2 2 3.500-4"/></svg><h3>Checks the profile first</h3><p><code>estol check</code> shows the services, ports and variables a run would get, and finds mistakes before a container starts.</p></article>
       <article><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12a8 8 0 1 0 2.600-5.900M4 4v5h5M12 8v4l3 2"/></svg><h3>Back to a clean state</h3><p><code>estol reset</code> puts a lease's databases back to the image, on the same ports. Handy when an agent has made a mess of them.</p></article>
       <article><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h9M4 12h7M4 18h7M15 15l2.500 2.500L22 12"/></svg><h3>Set-up steps per run</h3><p>Create buckets or topics with <code>after_ready</code>. If a step fails, your tests don't start, so it can't pass for a test failure.</p></article>
       <article><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6.500" cy="5.500" r="2.500"/><circle cx="6.500" cy="18.500" r="2.500"/><circle cx="17.500" cy="7.500" r="2.500"/><path d="M6.500 8v8M17.500 10c0 4-11 2-11 6"/></svg><h3>Follows your branches</h3><p>The image is keyed by your migration files, so a branch with new migrations builds its own on first use.</p></article>
@@ -556,7 +578,7 @@ postgres://admin:admin@127.0.0.1:35006/app?sslmode=disable
   </div>
 </section>
 
-<section id="compare" aria-labelledby="c-h">
+<section class="alt" id="compare" aria-labelledby="c-h">
   <div class="wrap">
     <h2 id="c-h">Five ways to run five agents.</h2>
     <p class="lede">The same compiled tests, on the same machine, set up five different ways. Two of them ran in parallel and got the right results both times. Only one of those two is already written.</p>
@@ -579,7 +601,7 @@ postgres://admin:admin@127.0.0.1:35006/app?sslmode=disable
   </div>
 </section>
 
-<section class="bench alt" id="benchmarks" aria-labelledby="b-h">
+<section class="bench" id="benchmarks" aria-labelledby="b-h">
   <div class="wrap">
     <h2 id="b-h">The numbers, including the ones it loses.</h2>
     <p class="lede">One Go service with 59 migrations, on an Apple M4 Pro with a Docker VM of 4 CPU and 6&nbsp;GiB. Bars are medians and whiskers run from min to max.</p>
@@ -794,6 +816,10 @@ cd estol &amp;&amp; go build -o estol .</pre><p>Standard library only, so there 
    {"svc":"Postgres","fresh":{"v":"0.73","lo":"0.73","hi":"0.77"},"lease":{"v":"0.41","lo":"0.30","hi":"0.44"}},
    {"svc":"MySQL 8.4","fresh":{"v":"4.21","lo":"4.19","hi":"4.27"},"lease":{"v":"0.56","lo":"0.56","hi":"0.60"}},
    {"svc":"Redis","fresh":{"v":"0.13","lo":"0.12","hi":"0.14"},"lease":{"v":"0.25","lo":"0.23","hi":"0.26"}}]},
+ "data":{"unit":"s","max":12,"step":2,"groups":[
+   {"svc":"MongoDB","sub":"2 million documents","fresh":{"v":"10.32","lo":"10.28","hi":"10.56","n":"3"},"lease":{"v":"1.16","lo":"0.97","hi":"1.53","n":"5"}},
+   {"svc":"MongoDB","sub":"400,000 documents","fresh":{"v":"2.96","lo":"2.94","hi":"3.06","n":"5"},"lease":{"v":"0.97","lo":"0.96","hi":"1.04","n":"5"}},
+   {"svc":"Elasticsearch","sub":"25,000 documents","fresh":{"v":"7.92","lo":"7.66","hi":"9.01","n":"5"},"lease":{"v":"6.86","lo":"6.50","hi":"7.19","n":"5"}}]},
  "ten":{"unit":"s","max":600,"step":100,"rows":[
    {"k":"Ten at once","sub":"measured, 3 rounds","v":"99.7","lo":"97.6","hi":"99.7","hl":true},
    {"k":"One after another","sub":"computed, not measured","v":"460","comp":true}]}
@@ -919,7 +945,7 @@ function tableFor(host,head,rows){
   head.forEach(function(h){tr.appendChild(el('th','',h))});th.appendChild(tr);t.appendChild(th);
   var tb=el('tbody');rows.forEach(function(r){var x=el('tr');r.forEach(function(c,i){x.appendChild(el('td',i>0?'n':'',c))});tb.appendChild(x)});t.appendChild(tb);w.appendChild(t);host.appendChild(w)
 }
-var state={sc:0,tbl:{time:false,mem:false,start:false,ten:false}};
+var state={sc:0,tbl:{time:false,mem:false,start:false,ten:false,data:false}};
 function scRows(spec,unit){return spec.rows.map(function(r){var a=D.arms[r.arm];return (r.bad||r.skip)?[a.name,r.skip?'not run again':'wrong results',r.tip||r.bad,'']:[a.name,fmtv(r.v,unit),r.lo!=null&&r.lo!==r.hi?r.lo+' to '+r.hi:'',a.desc.slice(0,0)]})}
 function renderScenario(){
   var s=D.scenarios[state.sc];
@@ -931,22 +957,25 @@ function renderScenario(){
   });
   $('#reading').textContent=s.read;
 }
-function renderStart(){
-  var host=$('#c-start'),spec=D.start;
-  if(state.tbl.start){var rows=[];spec.groups.forEach(function(g){rows.push([g.svc+', fresh container',g.fresh.v+' s',g.fresh.lo+' to '+g.fresh.hi]);rows.push([g.svc+', estol lease',g.lease.v+' s',g.lease.lo+' to '+g.lease.hi])});tableFor(host,['Setup','Median','Range (min to max)'],rows);return}
+function renderPairs(key,A,B){
+  var host=$('#c-'+key),spec=D[key];
+  if(state.tbl[key]){var rows=[];spec.groups.forEach(function(g){var s=g.svc+(g.sub?', '+g.sub:'');rows.push([s+', '+A,g.fresh.v+' s',g.fresh.lo+' to '+g.fresh.hi]);rows.push([s+', '+B,g.lease.v+' s',g.lease.lo+' to '+g.lease.hi])});tableFor(host,['Setup','Median','Range (min to max)'],rows);return}
   host.replaceChildren();var chart=el('div','chart');host.appendChild(chart);var n=Math.round(spec.max/spec.step);
   spec.groups.forEach(function(g,gi){
     [['fresh',g.fresh,0],['lease',g.lease,1]].forEach(function(p){
       var row=el('div','crow'+(p[2]?' hl':'')),lab=el('div','lab',p[2]?'':g.svc),t=track(spec,n);
+      if(g.sub&&!p[2])lab.appendChild(el('small','',g.sub));
       row.appendChild(lab);row.appendChild(t);chart.appendChild(row);bar(t,spec,p[1]);
-      var nm=g.svc+(p[2]?', estol lease':', fresh container');
+      var nm=g.svc+(g.sub?', '+g.sub:'')+', '+(p[2]?B:A);
       row.setAttribute('aria-label',nm+': '+p[1].v+' s, range '+p[1].lo+' to '+p[1].hi);
-      bindTip(row,{v:p[1].v+' s',name:nm,lines:['range '+p[1].lo+' to '+p[1].hi+' s · n=5']});
+      bindTip(row,{v:p[1].v+' s',name:nm,lines:['range '+p[1].lo+' to '+p[1].hi+' s · n='+(p[1].n||5)]});
     });
     if(gi<spec.groups.length-1)chart.appendChild(el('div','sep'));
   });
   axis(chart,spec);
 }
+function renderStart(){renderPairs('start','fresh container','estol lease')}
+function renderData(){renderPairs('data','loaded in every run','estol snapshot')}
 function renderTen(){
   var host=$('#c-ten'),spec=D.ten;
   if(state.tbl.ten){tableFor(host,['Setup','Wall time','Range (min to max)'],spec.rows.map(function(r){return[r.k+' ('+r.sub+')',(r.comp?'about ':'')+r.v+' s',r.lo?r.lo+' to '+r.hi:'']}));return}
@@ -962,8 +991,8 @@ function renderTen(){
 }
 var tabs=$('#tabs');
 D.scenarios.forEach(function(s,i){var b=el('button','tab',s.tab);b.type='button';var sm=el('small','',s.sub);b.appendChild(sm);b.addEventListener('click',function(){state.sc=i;renderScenario()});tabs.appendChild(b)});
-$$('.tbl-btn').forEach(function(b){b.addEventListener('click',function(){var k=b.dataset.tbl;state.tbl[k]=!state.tbl[k];b.setAttribute('aria-pressed',String(state.tbl[k]));b.textContent=state.tbl[k]?'Chart':'Table';if(k==='time'||k==='mem')renderScenario();else if(k==='start')renderStart();else renderTen()})});
-renderScenario();renderStart();renderTen();
+$$('.tbl-btn').forEach(function(b){b.addEventListener('click',function(){var k=b.dataset.tbl;state.tbl[k]=!state.tbl[k];b.setAttribute('aria-pressed',String(state.tbl[k]));b.textContent=state.tbl[k]?'Chart':'Table';if(k==='time'||k==='mem')renderScenario();else if(k==='start')renderStart();else if(k==='data')renderData();else renderTen()})});
+renderScenario();renderStart();renderData();renderTen();
 })();
 </script>
 <noscript><div class="wrap"><p>The charts need JavaScript. Every number on this page is in docs/benchmarks.md, docs/services.md or the README of the repository.</p></div></noscript>
