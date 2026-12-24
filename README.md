@@ -186,17 +186,19 @@ What estol changes, what it refuses and what was tested is in [docs/compose.md](
 | Clean databases again, without a new lease | `estol reset ID`: same ports, data back to the golden image |
 | Set-up steps in every run, such as creating buckets | [`after_ready`](docs/compose.md#after_ready): if a step fails, your command does not start |
 
-How much a snapshot saves depends on what is slow, loading the data or starting the service:
+A snapshot removes the loading time, so it saves more the more data you have:
 
 | Time until the data is there | Load it in every run | With a snapshot |
 |---|---|---|
 | MongoDB, 2 million documents | 10.32 s | **1.16 s** |
 | MongoDB, 400,000 documents | 2.96 s | **0.97 s** |
-| Elasticsearch, 25,000 documents | 7.92 s | **6.86 s** |
+| Elasticsearch, 2 million documents | 33.83 s | **8.04 s** |
+| Elasticsearch, 500,000 documents | 14.45 s | **6.64 s** |
+| Elasticsearch, 25,000 documents | 8.58 s | **7.67 s** |
 
-MongoDB starts in under a second, so loading is most of the wait. Elasticsearch spends its time starting, and a snapshot can't shorten that. If a service starts empty anyway, estol is no faster than plain `docker run`: 0.75 s against 0.67 s for MongoDB.
+What stays is the start of the service itself: under a second for MongoDB, 6 to 8 s for Elasticsearch. With little data there is little to save, and if a service starts empty anyway, estol is no faster than plain `docker run`: 0.75 s against 0.67 s for MongoDB.
 
-<sub>Medians on one machine, with data made up for the test. The image is built once, in 7 to 20 s. The 10.32 s was measured a day before the 1.16 s. Method: <a href="docs/services.md#loading-in-every-run-against-a-snapshot-2026-12-24-v020">docs/services.md</a>.</sub>
+<sub>Medians on one machine, with data made up for the test. The image is built once, in 7 to 41 s. Elasticsearch was loaded by one client. The 10.32 s was measured a day before the 1.16 s. Method: <a href="docs/services.md#loading-in-every-run-against-a-snapshot-2026-12-24-v020">docs/services.md</a>.</sub>
 
 ## Tell your agents
 

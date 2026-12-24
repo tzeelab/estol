@@ -2,11 +2,12 @@
 # What it costs to fill MongoDB and Elasticsearch with data in every lease, and what a snapshot of that data could save.
 # Usage: services_seed.sh [N=3]     env: AB (estol binary, default ./estol), the daemon as in daemon.sh, HOST_MIN_FREE (20),
 #                                   SVCS ("mongo es"), MONGO_MEM_MIB (1024: memory limit of the MongoDB container, tmpfs = that minus 192),
+#                                   ES_MEM_MIB (1536: the same for Elasticsearch),
 #                                   SCALE (1: the number of documents is multiplied by it; 1 = 400000 in MongoDB, 25000 in Elasticsearch)
 # Per service, n rounds (+1 warm-up, not reported), one container at a time:
 #   up      `estol up` of an empty lease (as in services_baseline.sh), seconds until ready;
 #   seed    the data load on that lease: MongoDB 20 collections x 20000 documents with 3 indexes each (mongosh in the container);
-#           Elasticsearch 5 indexes with a mapping x 5000 documents, `_bulk` and `_refresh` (curl from the host);
+#           Elasticsearch 5 indexes with a mapping x 5000 documents, `_bulk`, `_refresh` and `_flush` (es_fixture.py on the host);
 #   size    the data as the service reports it, and the memory of the container after the load (docker stats, 5 s later);
 #   restore the time to a lease that already holds that data, as a snapshot (the golden-image scheme estol uses for Postgres and
 #           MySQL) would give it: a container whose tmpfs data directory is filled by `cp -a /golden/. DATA/` from an image
@@ -17,7 +18,7 @@
 # here and are not those of any real test suite. Needs mongo:7 and docker.elastic.co/elasticsearch/elasticsearch:8.17.0 in the
 # daemon (nothing is pulled), perl, python3, curl.
 set -u
-N=${1:-3}; SCALE=${SCALE:-1}; SVCS=${SVCS:-mongo es}; MMIB=${MONGO_MEM_MIB:-1024}; HERE=$(cd "$(dirname "$0")" && pwd)
+N=${1:-3}; SCALE=${SCALE:-1}; SVCS=${SVCS:-mongo es}; MMIB=${MONGO_MEM_MIB:-1024}; EMIB=${ES_MEM_MIB:-1536}; HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/daemon.sh"
 HOST_MIN_FREE=${HOST_MIN_FREE:-20}
 tmp=$(mktemp -d) || exit 2
@@ -54,7 +55,7 @@ hostport() { docker port "$1" "$2/tcp" | head -1 | sed 's/.*://'; }
 MONGO_IMG=mongo:7; ES_IMG=docker.elastic.co/elasticsearch/elasticsearch:8.17.0
 MUID=$(docker run --rm --pull never --entrypoint id $MONGO_IMG -u mongodb); MGID=$(docker run --rm --pull never --entrypoint id $MONGO_IMG -g mongodb)
 echo '{"name":"bench-mongo","services":{"mongo":{"kind":"generic","image":"'$MONGO_IMG'","ports":{"mongo":27017},"memory":"'$MMIB'm","ready_timeout":90,"command":["--wiredTigerCacheSizeGB","0.25"]}}}' > $tmp/mongo.json
-echo '{"name":"bench-es","services":{"es":{"kind":"generic","image":"'$ES_IMG'","ports":{"http":9200},"memory":"1536m","ready_timeout":180,"env":{"discovery.type":"single-node","xpack.security.enabled":"false","ES_JAVA_OPTS":"-Xms256m -Xmx512m"},"ready_cmd":["curl","-sf","localhost:9200/_cluster/health"]}}}' > $tmp/es.json
+echo '{"name":"bench-es","services":{"es":{"kind":"generic","image":"'$ES_IMG'","ports":{"http":9200},"memory":"'$EMIB'm","ready_timeout":180,"env":{"discovery.type":"single-node","xpack.security.enabled":"false","ES_JAVA_OPTS":"-Xms256m -Xmx512m"},"ready_cmd":["curl","-sf","localhost:9200/_cluster/health"]}}}' > $tmp/es.json
 
 # ---- the data
 cat > $tmp/seed.js <<'EOF'
@@ -72,18 +73,7 @@ for (let c = 0; c < 20; c++) {
 const s = d.stats(); print(Math.round(s.dataSize / 1048576) + ' ' + Math.round(s.indexSize / 1048576));
 EOF
 perl -pi -e "s/__SCALE__/$SCALE/" $tmp/seed.js
-python3 - $tmp $SCALE <<'EOF'
-import json, sys
-for x in range(5):
-    with open(f"{sys.argv[1]}/bulk{x}.ndjson", "w") as f:
-        for n in range(5000 * int(sys.argv[2])):
-            f.write('{"index":{}}\n')
-            f.write(json.dumps({"id": n, "user": f"user{n % 1000}", "title": f"title {n} of the quick brown fox", "price": n * 0.5,
-                                "created": "2025-01-01T00:00:00Z", "tags": ["a", f"t{n % 7}"], "body": "lorem ipsum dolor sit amet " * 4}) + "\n")
-json.dump({"settings": {"number_of_shards": 1, "number_of_replicas": 0}, "mappings": {"properties": {"id": {"type": "integer"},
-  "user": {"type": "keyword"}, "title": {"type": "text"}, "price": {"type": "float"}, "created": {"type": "date"},
-  "tags": {"type": "keyword"}, "body": {"type": "text"}}}}, open(f"{sys.argv[1]}/mapping.json", "w"))
-EOF
+case " $SVCS " in *" es "*) python3 "$HERE/es_fixture.py" gen $tmp $SCALE ;; esac
 
 mongo_seed() {  # mongo_seed CONTAINER -> prints "data MiB, index MiB"
   docker exec "$1" mongosh --quiet --eval "$(cat $tmp/seed.js)" | tail -1
@@ -94,14 +84,7 @@ mongo_count() {  # prints the count, or fails
 }
 mongo_wait_count() { n=$(mongo_count "$1"); }  # sets n, for poll
 es_ready() { docker exec "$1" curl -sf localhost:9200/_cluster/health >/dev/null 2>&1; }
-es_seed() {  # es_seed HOSTPORT
-  local u=127.0.0.1:$1 x
-  for x in 0 1 2 3 4; do
-    curl -sf -XPUT -H 'Content-Type: application/json' $u/idx$x --data-binary @$tmp/mapping.json >/dev/null || return 1
-    curl -sf -XPOST -H 'Content-Type: application/x-ndjson' $u/idx$x/_bulk --data-binary @$tmp/bulk$x.ndjson | python3 -c 'import json,sys; sys.exit(1 if json.load(sys.stdin)["errors"] else 0)' || return 1
-  done
-  curl -sf -XPOST $u/_refresh >/dev/null
-}
+es_seed() { python3 "$HERE/es_fixture.py" load $tmp "$1"; }  # es_seed HOSTPORT
 es_count() { curl -sf "127.0.0.1:$1/idx0/_count" | python3 -c 'import json,sys; print(json.load(sys.stdin)["count"])'; }
 
 for svc in $SVCS; do
@@ -115,7 +98,7 @@ for svc in $SVCS; do
            mongo_seed $P-gb >/dev/null; docker stop -t 60 $P-gb >/dev/null
            docker run --name $P-gc --pull never --user 0 -v $P-mongo:/src --entrypoint sh $MONGO_IMG -c 'mkdir -p /golden && cp -a /src/. /golden/ && rm -rf /golden/.mongodb' >/dev/null
            docker commit $P-gc $P/mongo:g >/dev/null ;;
-    es)    docker run -d --pull never --name $P-gb --memory 1536m -v $P-es:/usr/share/elasticsearch/data -p 127.0.0.1::9200 \
+    es)    docker run -d --pull never --name $P-gb --memory ${EMIB}m -v $P-es:/usr/share/elasticsearch/data -p 127.0.0.1::9200 \
              -e discovery.type=single-node -e xpack.security.enabled=false -e 'ES_JAVA_OPTS=-Xms256m -Xmx512m' $ES_IMG >/dev/null
            poll es_ready $P-gb || { echo "  golden build: not ready"; exit 1; }
            es_seed $(hostport $P-gb 9200) || { echo "  golden build: seed failed"; exit 1; }
@@ -147,8 +130,8 @@ for svc in $SVCS; do
                -c 'cp -a /golden/. /data/db/ && exec mongod --bind_ip_all --wiredTigerCacheSizeGB 0.25' >/dev/null
              hp=$(hostport $r 27017); poll tcp_probe $hp; e1=$(now)
              n=; poll mongo_wait_count $r; e2=$(now) ;;
-      es)    docker run -d --pull never --name $r --memory 1536m --pids-limit 512 -p 127.0.0.1::9200 --user 1000:0 \
-               --tmpfs /usr/share/elasticsearch/data:rw,uid=1000,gid=0,mode=770,size=1344m \
+      es)    docker run -d --pull never --name $r --memory ${EMIB}m --pids-limit 512 -p 127.0.0.1::9200 --user 1000:0 \
+               --tmpfs /usr/share/elasticsearch/data:rw,uid=1000,gid=0,mode=770,size=$((EMIB-192))m \
                -e discovery.type=single-node -e xpack.security.enabled=false -e 'ES_JAVA_OPTS=-Xms256m -Xmx512m' \
                --entrypoint sh $P/es:g -c 'cp -a /golden/. /usr/share/elasticsearch/data/ && exec /bin/tini -- /usr/local/bin/docker-entrypoint.sh eswrapper' >/dev/null
              hp=$(hostport $r 9200); poll es_ready $r; e1=$(now)

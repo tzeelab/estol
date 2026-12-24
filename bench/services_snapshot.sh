@@ -4,14 +4,15 @@
 # port). Times are wall clock of the estol command, one lease at a time. Repetition 0 is a warm-up and not reported.
 # Usage: services_snapshot.sh [N=3]   env: AB (estol binary, default ./estol), the daemon as in daemon.sh, SVCS ("mongo es"),
 #                                     SCALE (1: 400000 MongoDB documents, 25000 Elasticsearch documents), HOST_MIN_FREE (20),
-#                                     MONGO_MEM_MIB (1024: memory limit of MongoDB; SCALE=5 needs 2048)
+#                                     MONGO_MEM_MIB (1024: memory limit of MongoDB; SCALE=5 needs 2048),
+#                                     ES_MEM_MIB (1536: memory limit of Elasticsearch; SCALE=20 and 80 were run with 3072)
 # Each round of the golden build removes the golden image first, so the build time is a first use, not a cache hit.
 # Needs mongo:7 and docker.elastic.co/elasticsearch/elasticsearch:8.17.0 in the daemon (nothing is pulled), perl, python3,
-# and curl on the host (Elasticsearch is loaded from the host with _bulk; MongoDB through a throwaway mongo:7 container).
+# and curl on the host (Elasticsearch is loaded from the host by es_fixture.py; MongoDB through a throwaway mongo:7 container).
 set -u
 N=${1:-3}; HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/daemon.sh"
-SVCS=${SVCS:-"mongo es"}; SCALE=${SCALE:-1}; HOST_MIN_FREE=${HOST_MIN_FREE:-20}; MMIB=${MONGO_MEM_MIB:-1024}
+SVCS=${SVCS:-"mongo es"}; SCALE=${SCALE:-1}; HOST_MIN_FREE=${HOST_MIN_FREE:-20}; MMIB=${MONGO_MEM_MIB:-1024}; EMIB=${ES_MEM_MIB:-1536}
 tmp=$(mktemp -d) || exit 2
 ID=
 cleanup() { [ -z "$ID" ] || "$AB" down "$ID" >/dev/null 2>&1; rm -rf "$tmp"; }
@@ -43,20 +44,12 @@ EOF
 EOF
 }
 es_files() {
-  python3 - "$SCALE" <<'EOF'
-import json, sys
-n = 5000 * int(sys.argv[1])
-with open("fixtures/bulk.ndjson", "w") as f:
-    for x in range(5):
-        for i in range(n):
-            f.write(json.dumps({"index": {"_index": "idx%d" % x, "_id": i}}) + "\n")
-            f.write(json.dumps({"a": i, "b": "user%d" % (i % 1000), "c": i * 0.5, "pad": "x" * 60}) + "\n")
-EOF
-  cat > .estol.json <<'EOF'
-{"name":"bench-snap-es","services":{"es":{"kind":"generic","image":"docker.elastic.co/elasticsearch/elasticsearch:8.17.0","ports":{"http":9200},"memory":"1536m","ready_timeout":180,
+  cp "$HERE/es_fixture.py" fixtures/ && python3 fixtures/es_fixture.py gen fixtures "$SCALE"
+  sed "s/__MEM__/${EMIB}m/" > .estol.json <<'EOF'
+{"name":"bench-snap-es","services":{"es":{"kind":"generic","image":"docker.elastic.co/elasticsearch/elasticsearch:8.17.0","ports":{"http":9200},"memory":"__MEM__","ready_timeout":180,
   "env":{"discovery.type":"single-node","xpack.security.enabled":"false","ES_JAVA_OPTS":"-Xms256m -Xmx512m"},
   "ready_cmd":["curl","-sf","localhost:9200/_cluster/health?wait_for_status=yellow&timeout=1s"],"snapshot":"/usr/share/elasticsearch/data"}},
- "migrate":[["sh","-c","curl -sf -H 'Content-Type: application/x-ndjson' -XPOST \"localhost:$ES_PORT/_bulk?refresh=true\" --data-binary @fixtures/bulk.ndjson | grep -q '\"errors\":false' && curl -sf -XPOST \"localhost:$ES_PORT/_flush?wait_if_ongoing=true\" >/dev/null"]],
+ "migrate":[["sh","-c","python3 fixtures/es_fixture.py load fixtures $ES_PORT"]],
  "key_paths":["fixtures"],"env":{"ES_PORT":"{es_port}"}}
 EOF
 }
