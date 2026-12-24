@@ -967,3 +967,81 @@ func TestDockerResetInsideRunPostgresAndGeneric(t *testing.T) {
 		t.Errorf("leases left: %+v", left)
 	}
 }
+
+// Postgres and MySQL leases have the golden data, and reset gives it back after a test changed it: a row added, a row
+// deleted, a table dropped and a database created. The host ports stay.
+func TestDockerResetPostgresAndMySQL(t *testing.T) {
+	a := testApp(t, 2)
+	for _, img := range []string{"mysql:8.4", "postgres:16-alpine"} {
+		if !a.D.ImageExists(img) {
+			t.Skipf("%s is not present: %s", img, a.D.PullHint(img))
+		}
+	}
+	p, repo := repoWith(t, `{"name":"selftest","services":{
+		"db":{"kind":"mysql","database":"app","databases":["app_e2e"],"init_sql_files":["testdata/mysql_init.sql"]},
+		"pg":{"kind":"postgres","init_sql_files":["testdata/init.sql"]}},"key_paths":["testdata"]}`)
+	r, err := a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pg, db := "agentbed-"+r.ID+"-pg", "agentbed-"+r.ID+"-db"
+	golden := func(when string) {
+		t.Helper()
+		if got := psql(t, a, pg, "test-db", "select count(*), min(who) from marker"); got != "1|golden" {
+			t.Errorf("%s: postgres marker: %q", when, got)
+		}
+		if got := mysqlOut(t, a, db, "app", "select count(*), min(who) from marker"); got != "1\tgolden" {
+			t.Errorf("%s: mysql marker: %q", when, got)
+		}
+		if got := mysqlOut(t, a, db, "app", "select count(*) from information_schema.schemata where schema_name = 'app_e2e'"); got != "1" {
+			t.Errorf("%s: mysql extra database app_e2e: %q", when, got)
+		}
+		if got := mysqlOut(t, a, db, "app", "select count(*) from information_schema.schemata where schema_name = 'scratch'"); got != "0" {
+			t.Errorf("%s: mysql database scratch must not exist: %q", when, got)
+		}
+	}
+	ports := func() string {
+		l, _ := a.Find(r.ID)
+		return fmt.Sprint(l.Svc["pg"].Ports, l.Svc["db"].Ports)
+	}
+	golden("after up")
+	before := ports()
+	for round, names := range [][]string{{"db"}, {"pg"}, nil} { // each alone, then both
+		psql(t, a, pg, "test-db", "insert into marker(who) values ('changed'); delete from marker where who = 'golden'")
+		psql(t, a, pg, "test-db", "create table if not exists scratch(x int)")
+		mysqlOut(t, a, db, "app", "insert into marker(who) values ('changed'); delete from marker where who = 'golden'; create database if not exists scratch")
+		done, err := a.Reset(p, repo, r.ID, names)
+		if err != nil {
+			t.Fatalf("round %d reset %v: %v", round, names, err)
+		}
+		want := len(names)
+		if want == 0 {
+			want = 2
+		}
+		if len(done) != want {
+			t.Errorf("round %d: reset %v returned %v", round, names, done)
+		}
+		// a service that was not named keeps the changes: reset touches only what it was asked to
+		switch fmt.Sprint(names) {
+		case "[db]":
+			if got := psql(t, a, pg, "test-db", "select count(*), min(who) from marker"); got != "1|changed" {
+				t.Errorf("reset of db alone must leave postgres as it was: %q", got)
+			}
+			psql(t, a, pg, "test-db", "delete from marker; insert into marker(who) values ('golden'); drop table scratch")
+			if got := mysqlOut(t, a, db, "app", "select count(*), min(who) from marker"); got != "1\tgolden" {
+				t.Errorf("reset of db: %q", got)
+			}
+		case "[pg]":
+			if got := mysqlOut(t, a, db, "app", "select count(*), min(who) from marker"); got != "1\tchanged" {
+				t.Errorf("reset of pg alone must leave mysql as it was: %q", got)
+			}
+			mysqlOut(t, a, db, "app", "delete from marker; insert into marker(who) values ('golden'); drop database scratch")
+		default:
+			golden("after reset of both")
+		}
+	}
+	if after := ports(); after != before {
+		t.Errorf("host ports changed by reset: %s -> %s", before, after)
+	}
+	golden("at the end")
+}
