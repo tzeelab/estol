@@ -40,7 +40,8 @@ const (
 	vPorts    = "agentbed.v2.ports"    // reserved host ports for the agent's servers
 	vProfile  = "agentbed.v2.profile"
 	vCreated  = "agentbed.v2.created"
-	vWeight   = "agentbed.v2.weight" // MiB the lease is budgeted (leaseWeightMiB); leases of older binaries have none
+	vWeight   = "agentbed.v2.weight"   // MiB the lease is budgeted (leaseWeightMiB); leases of older binaries have none
+	vStartBy  = "agentbed.v2.start_by" // unix seconds: until then a container that does not run yet is no fault (compose leases)
 )
 
 type App struct {
@@ -94,8 +95,9 @@ type Lease struct {
 	Expires  time.Time
 	OwnerPID int
 	Ports    []int
-	Weight   int      // MiB budgeted, 0 when the lease does not say (made by an older binary)
-	Want     []string // the services the lease was made with
+	Weight   int       // MiB budgeted, 0 when the lease does not say (made by an older binary)
+	StartBy  time.Time // zero, or until when its services may still wait for each other to start
+	Want     []string  // the services the lease was made with
 	Svc      map[string]*SvcState
 	Legacy   bool // made by a version before services: containers pg and redis
 }
@@ -103,7 +105,7 @@ type Lease struct {
 var portMapRe = regexp.MustCompile(`127\.0\.0\.1:(\d+)->(\d+)/tcp`)
 
 const psFmt = `{{.Names}}|{{.Label "agentbed.role"}}|{{.Label "agentbed.lease"}}|{{.Label "agentbed.expires"}}|{{.Label "agentbed.owner"}}|{{.Label "agentbed.ports"}}|{{.Label "agentbed.profile"}}|{{.Label "agentbed.created"}}|{{.Label "agentbed.redis"}}|{{.State}}|{{.Ports}}|` +
-	`{{.Label "agentbed.v2.lease"}}|{{.Label "agentbed.v2.service"}}|{{.Label "agentbed.v2.services"}}|{{.Label "agentbed.v2.expires"}}|{{.Label "agentbed.v2.owner"}}|{{.Label "agentbed.v2.ports"}}|{{.Label "agentbed.v2.profile"}}|{{.Label "agentbed.v2.created"}}|{{.Label "agentbed.v2.weight"}}`
+	`{{.Label "agentbed.v2.lease"}}|{{.Label "agentbed.v2.service"}}|{{.Label "agentbed.v2.services"}}|{{.Label "agentbed.v2.expires"}}|{{.Label "agentbed.v2.owner"}}|{{.Label "agentbed.v2.ports"}}|{{.Label "agentbed.v2.profile"}}|{{.Label "agentbed.v2.created"}}|{{.Label "agentbed.v2.weight"}}|{{.Label "agentbed.v2.start_by"}}`
 
 func atoi(s string) int { n, _ := strconv.Atoi(s); return n }
 
@@ -139,7 +141,7 @@ func parsePS(out string) (leases []Lease, builds []Lease) {
 	m := map[string]*Lease{}
 	for _, line := range strings.Split(out, "\n") {
 		f := strings.Split(line, "|")
-		if len(f) != 20 || !strings.HasPrefix(f[0], "agentbed-") {
+		if len(f) != 21 || !strings.HasPrefix(f[0], "agentbed-") {
 			continue
 		}
 		name, role := f[0], f[1]
@@ -187,6 +189,9 @@ func parsePS(out string) (leases []Lease, builds []Lease) {
 		}
 		if l.Weight == 0 {
 			l.Weight = atoi(f[19])
+		}
+		if l.StartBy.IsZero() {
+			l.StartBy = unixTime(f[20])
 		}
 		if len(l.Want) == 0 && services != "" {
 			l.Want = strings.Split(services, ",")
@@ -266,6 +271,10 @@ func (l Lease) servicePorts() string {
 		for _, cp := range cps {
 			hp = append(hp, strconv.Itoa(l.Svc[n].Ports[cp]))
 		}
+		if len(hp) == 0 { // a job, a service that publishes nothing, or a container that does not run
+			parts = append(parts, n)
+			continue
+		}
 		parts = append(parts, n+":"+strings.Join(hp, "/"))
 	}
 	return strings.Join(parts, " ")
@@ -287,6 +296,9 @@ func (l Lease) labels(svc string) []string {
 		vOwner + "=" + strconv.Itoa(l.OwnerPID), vPorts + "=" + joinInts(l.Ports)}
 	if l.Weight > 0 { // a lease of an older binary has none
 		out = append(out, vWeight+"="+strconv.Itoa(l.Weight))
+	}
+	if !l.StartBy.IsZero() {
+		out = append(out, vStartBy+"="+strconv.FormatInt(l.StartBy.Unix(), 10))
 	}
 	return out
 }
@@ -310,7 +322,7 @@ func shouldReap(l Lease, now time.Time, alive func(int) bool) (bool, string) {
 	if l.OwnerPID > 0 && !young && !alive(l.OwnerPID) {
 		return true, "owner process is gone"
 	}
-	if p := l.problem(); p != "" && !young {
+	if p := l.problem(); p != "" && !young && !now.Before(l.StartBy) {
 		return true, p
 	}
 	return false, ""
@@ -386,20 +398,26 @@ func (a *App) Down(id string) error {
 		return fmt.Errorf("lease id %q is not 8 hex characters", id)
 	}
 	d := a.cleanup()
-	out, err := d.Run(60*time.Second, "ps", "-a", "--filter", "name=agentbed-"+id+"-", "--format", "{{.Names}}")
+	out, err := d.Run(60*time.Second, "ps", "-a", "--filter", "name=agentbed-"+id+"-", "--format", `{{.Names}}|{{.Label "com.docker.compose.project"}}`)
 	if err != nil {
 		return err
 	}
 	var names []string
-	for _, n := range strings.Fields(out) {
+	compose := false
+	for _, f := range strings.Fields(out) {
+		n, project, _ := strings.Cut(f, "|")
 		if strings.HasPrefix(n, "agentbed-"+id+"-") { // the filter is a substring match
 			names = append(names, n)
+			compose = compose || project != ""
 		}
 	}
 	if len(names) == 0 {
 		return errNoLease
 	}
 	_, err = d.Run(120*time.Second, append([]string{"rm", "-f", "-v"}, names...)...)
+	if err == nil && compose {
+		err = a.removeNetworksAndVolumes(id)
+	}
 	return err
 }
 
@@ -743,10 +761,106 @@ func (a *App) imageExec(s Svc) (Svc, error) {
 	return s, nil
 }
 
-// Up creates a lease: golden images, admission, containers, readiness, env.
+// Up creates a lease and runs the profile's after_ready commands in it. When one of them fails the lease is removed.
 func (a *App) Up(o UpOpts) (*Result, error) {
-	p := o.Profile
 	t0 := time.Now()
+	up := a.upServices
+	if o.Profile.Compose != nil {
+		up = a.upCompose
+	}
+	res, err := up(o)
+	if err != nil {
+		return nil, err
+	}
+	for _, c := range o.Profile.AfterReady {
+		a.logf("running after_ready command from the profile, in %s: %s", o.RepoDir, strings.Join(c, " "))
+		if err := runHost(c, o.RepoDir, a.hostEnv(res.Env), a.Log, a.Stop); err != nil {
+			a.Down(res.ID)
+			return nil, wrapErr(err, "after_ready %v failed, so the command was not run", c)
+		}
+	}
+	var parts []string
+	names := make([]string, 0, len(res.Services))
+	for n := range res.Services {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		if s := res.Services[n]; s.Port > 0 {
+			parts = append(parts, fmt.Sprintf("%s :%d", n, s.Port))
+		}
+	}
+	a.logf("lease %s ready in %.2fs (%s) on %s", res.ID, time.Since(t0).Seconds(), strings.Join(parts, ", "), a.D.Where())
+	return res, nil
+}
+
+// hostEnv is the environment of a profile's host command (migrate, after_ready): env, and the daemon estol uses, also
+// when that comes from --host, --context or the config file, so that a command that runs docker reaches it.
+func (a *App) hostEnv(env map[string]string) map[string]string {
+	out := make(map[string]string, len(env)+1)
+	for k, v := range env {
+		out[k] = v
+	}
+	switch {
+	case a.D.Host != "":
+		out["DOCKER_HOST"] = a.D.Host
+	case a.D.Context != "":
+		out["DOCKER_CONTEXT"] = a.D.Context
+	}
+	return out
+}
+
+// admit waits until a lease of `weight` MiB may start. It returns with the admission lock held, and the leases there are.
+func (a *App) admit(weight int, wait time.Duration) (*Lock, []Lease, error) {
+	deadline := time.Now().Add(wait)
+	for {
+		lk, err := LockFile(a.State+"/admit.lock", 2*time.Minute, a.Stop)
+		if err != nil {
+			return nil, nil, err
+		}
+		a.Reap(time.Now()) // every pass: a waiter frees what died or expired while it waited
+		leases, _, err := a.List()
+		if err != nil {
+			lk.Unlock()
+			return nil, nil, err
+		}
+		why := a.refusal(leases, weight)
+		if why == "" {
+			return lk, leases, nil
+		}
+		lk.Unlock()
+		if a.stopped() {
+			return nil, nil, errInterrupted
+		}
+		if time.Now().After(deadline) {
+			return nil, nil, fmt.Errorf("no capacity: %s (estol ls shows who holds them; wait with --wait, or estol gc)%s", why, a.MaxNote)
+		}
+		time.Sleep(2 * time.Second)
+	}
+}
+
+// reservePorts picks n free host ports for the agent's servers. used holds every port the leases have, and the new ones.
+func reservePorts(leases []Lease, n int) (used map[int]bool, ports []int, err error) {
+	used = map[int]bool{}
+	for _, l := range leases {
+		for _, q := range append(l.hostPorts(), l.Ports...) {
+			used[q] = true
+		}
+	}
+	for i := 0; i < n; i++ {
+		q, err := freePort(used)
+		if err != nil {
+			return nil, nil, err
+		}
+		used[q] = true
+		ports = append(ports, q)
+	}
+	return used, ports, nil
+}
+
+// upServices creates a lease of the profile's services: golden images, admission, containers, readiness, env.
+func (a *App) upServices(o UpOpts) (*Result, error) {
+	p := o.Profile
 	if err := a.checkImages(p); err != nil {
 		return nil, err
 	}
@@ -759,56 +873,15 @@ func (a *App) Up(o UpOpts) (*Result, error) {
 		return nil, err
 	}
 	extra := a.volumeSets(p, golden)
-	lk, err := LockFile(a.State+"/admit.lock", 2*time.Minute, a.Stop)
+	weight := leaseWeightMiB(p)
+	lk, leases, err := a.admit(weight, o.Wait)
 	if err != nil {
 		return nil, err
 	}
-	locked := true
-	defer func() {
-		if locked {
-			lk.Unlock()
-		}
-	}()
-	deadline := time.Now().Add(o.Wait)
-	weight := leaseWeightMiB(p)
-	var leases []Lease
-	for {
-		a.Reap(time.Now()) // every pass: a waiter frees what died or expired while it waited
-		leases, _, err = a.List()
-		if err != nil {
-			return nil, err
-		}
-		why := a.refusal(leases, weight)
-		if why == "" {
-			break
-		}
-		if a.stopped() {
-			return nil, errInterrupted
-		}
-		if time.Now().After(deadline) {
-			return nil, fmt.Errorf("no capacity: %s (estol ls shows who holds them; wait with --wait, or estol gc)%s", why, a.MaxNote)
-		}
-		lk.Unlock()
-		time.Sleep(2 * time.Second)
-		if lk, err = LockFile(a.State+"/admit.lock", 2*time.Minute, a.Stop); err != nil {
-			locked = false
-			return nil, err
-		}
-	}
-	used := map[int]bool{}
-	for _, l := range leases {
-		for _, q := range append(l.hostPorts(), l.Ports...) {
-			used[q] = true
-		}
-	}
-	var ports []int
-	for i := 0; i < p.Ports; i++ {
-		q, err := freePort(used)
-		if err != nil {
-			return nil, err
-		}
-		used[q] = true
-		ports = append(ports, q)
+	defer lk.Unlock() // a no-op once unlocked below
+	used, ports, err := reservePorts(leases, p.Ports)
+	if err != nil {
+		return nil, err
 	}
 	svcs := make([]Svc, len(p.Svcs)) // ports the profile leaves to estol (0) are picked now, free on the host and not used by a lease
 	for i, s := range p.Svcs {
@@ -843,18 +916,12 @@ func (a *App) Up(o UpOpts) (*Result, error) {
 		}
 	}
 	lk.Unlock()
-	locked = false
 
 	res, err := a.finish(p, id, ports, now.Add(o.TTL))
 	if err != nil {
 		a.Down(id)
 		return nil, err
 	}
-	var parts []string
-	for _, s := range p.Svcs {
-		parts = append(parts, fmt.Sprintf("%s :%s", s.Name, res.Env["ESTOL_"+strings.ToUpper(s.Name)+"_PORT"]))
-	}
-	a.logf("lease %s ready in %.2fs (%s) on %s", id, time.Since(t0).Seconds(), strings.Join(parts, ", "), a.D.Where())
 	return res, nil
 }
 
@@ -1083,6 +1150,11 @@ func (a *App) finish(p Profile, id string, ports []int, exp time.Time) (*Result,
 	if err != nil {
 		return nil, err
 	}
+	return a.result(p, id, ports, exp, hp)
+}
+
+// result describes a lease whose services are ready: its environment and addresses. hp maps service, container port to host port.
+func (a *App) result(p Profile, id string, ports []int, exp time.Time, hp map[string]map[int]int) (*Result, error) {
 	vals := leaseValues(p, id, hp, ports)
 	env, err := p.Expand(vals)
 	if err != nil {
@@ -1096,7 +1168,7 @@ func (a *App) finish(p Profile, id string, ports []int, exp time.Time) (*Result,
 		}
 		v := s.values(hp[s.Name])
 		info := SvcInfo{Kind: s.Kind, Port: atoi(v[s.Name+"_port"]), Addr: v[s.Name+"_addr"], DSN: v[s.Name+"_dsn"]}
-		if s.Kind == "generic" {
+		if s.namedPorts() {
 			info.Ports = map[string]int{}
 			for _, np := range s.cports() {
 				info.Ports[np.Name] = hp[s.Name][np.Port]
@@ -1121,6 +1193,9 @@ func (a *App) finish(p Profile, id string, ports []int, exp time.Time) (*Result,
 // snapshot) and the ports not reserved (all of them during a build) are empty.
 func leaseValues(p Profile, id string, hp map[string]map[int]int, ports []int) map[string]string {
 	v := map[string]string{"lease": id}
+	if p.Compose != nil {
+		v["project"] = composeProject(id)
+	}
 	for _, s := range p.Svcs {
 		for k, x := range s.values(hp[s.Name]) {
 			v[k] = x

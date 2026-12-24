@@ -668,17 +668,17 @@ func TestServiceProfileErrors(t *testing.T) {
 func TestParsePSNewAndOlderLeases(t *testing.T) {
 	line := func(f ...string) string { return strings.Join(f, "|") }
 	v2 := func(name, state, ports, lease, svc string) string {
-		return line(name, "", "", "", "", "", "", "", "", state, ports, lease, svc, "db,mail", "1900000000", "77", "41010,41011", "shop", "1800000000", "742")
+		return line(name, "", "", "", "", "", "", "", "", state, ports, lease, svc, "db,mail", "1900000000", "77", "41010,41011", "shop", "1800000000", "742", "")
 	}
 	out := strings.Join([]string{
 		strings.Replace(v2("agentbed-aaaa1111-db", "running", "127.0.0.1:41001->3306/tcp", "aaaa1111", "db"), "agentbed-aaaa1111-db||", "agentbed-aaaa1111-db|build|", 1), // inherited role=build
 		v2("agentbed-aaaa1111-mail", "running", "127.0.0.1:41002->1025/tcp, 127.0.0.1:41003->8025/tcp", "aaaa1111", "mail"),
 		// a lease of the version before services: containers pg and redis, the flag only on pg
-		line("agentbed-bbbb2222-pg", "pg", "bbbb2222", "1900000000", "55", "41020", "old", "1800000000", "1", "running", "127.0.0.1:41021->5432/tcp", "", "", "", "", "", "", "", "", ""),
-		line("agentbed-bbbb2222-redis", "redis", "bbbb2222", "1900000000", "", "", "old", "1800000000", "", "exited", "", "", "", "", "", "", "", "", "", ""),
-		line("agentbed-build-0123456789ab-pg", "build", "", "1900000000", "", "", "", "", "", "running", "", "", "", "", "", "", "", "", "", ""),
-		line("agentbed-cccc3333-redis", "redis", "cccc3333", "1900000000", "", "", "old", "1800000000", "", "running", "", "", "", "", "", "", "", "", "", ""), // only redis left
-		line("agentbed-notours", "", "", "", "", "", "", "", "", "running", "", "", "", "", "", "", "", "", "", ""),
+		line("agentbed-bbbb2222-pg", "pg", "bbbb2222", "1900000000", "55", "41020", "old", "1800000000", "1", "running", "127.0.0.1:41021->5432/tcp", "", "", "", "", "", "", "", "", "", ""),
+		line("agentbed-bbbb2222-redis", "redis", "bbbb2222", "1900000000", "", "", "old", "1800000000", "", "exited", "", "", "", "", "", "", "", "", "", "", ""),
+		line("agentbed-build-0123456789ab-pg", "build", "", "1900000000", "", "", "", "", "", "running", "", "", "", "", "", "", "", "", "", "", ""),
+		line("agentbed-cccc3333-redis", "redis", "cccc3333", "1900000000", "", "", "old", "1800000000", "", "running", "", "", "", "", "", "", "", "", "", "", ""), // only redis left
+		line("agentbed-notours", "", "", "", "", "", "", "", "", "running", "", "", "", "", "", "", "", "", "", "", ""),
 	}, "\n")
 	leases, builds := parsePS(out)
 	if len(leases) != 3 || len(builds) != 1 {
@@ -820,14 +820,14 @@ func TestExampleProfilesLoad(t *testing.T) {
 	if len(files) < 3 {
 		t.Fatalf("examples: %v", files)
 	}
-	files = append(files, filepath.Join("examples", "quickstart", ".estol.json"))
+	files = append(files, filepath.Join("examples", "quickstart", ".estol.json"), filepath.Join("examples", "compose", ".estol.json"))
 	for _, f := range files {
 		p, _, err := LoadProfile(f, ".")
 		if err != nil {
 			t.Errorf("%s: %v", f, err)
 			continue
 		}
-		if len(p.Svcs) == 0 {
+		if len(p.Svcs) == 0 && p.Compose == nil {
 			t.Errorf("%s: no services", f)
 		}
 		if filepath.Base(f) == "postgres-redis.json" {

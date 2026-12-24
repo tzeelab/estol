@@ -1,6 +1,6 @@
-# estol: running an existing compose file (proposal)
+# estol: running an existing compose file (design)
 
-**Status: proposal. Only step 0 is built.** The mechanisms marked "checked" were tried with throwaway scripts on 2026-12-24; see [What was checked](#what-was-checked).
+**Status: steps 0 and 1 are built; [compose.md](compose.md) says how to use them. Golden images (`snapshot`, step 2) are still a proposal.** The mechanisms marked "checked" were tried with throwaway scripts on 2026-12-24; see [What was checked](#what-was-checked).
 
 ## Summary
 
@@ -54,7 +54,7 @@ Not goals: replacing compose, building images, several copies of one service, a 
 | `snapshot` | the data directory; the service gets a golden image (step 2) |
 | `ready_timeout` | seconds, 1 to 600, default 60 |
 
-- Only the listed services and what they `depends_on` are started. Leaving out Kibana means not listing it.
+- Only the listed services are started. Leaving out Kibana means not listing it. What a listed service depends on has to be listed too (built this way; the proposal was to start it silently): it needs a memory limit and may be a job, and the error names it.
 - Placeholders are `{S_host}`, `{S_port}`, `{S_addr}`, and `{S_<container port>_port}` and `_addr` when a service publishes several (`{s3_9001_addr}`). There is no `{S_dsn}`: estol does not know the credentials in a compose file.
 - `{project}` is the compose project of the lease.
 - `compose` together with `services` is an error in the first version. The two would sit on different networks.
@@ -65,7 +65,7 @@ There is no `--compose FILE --services a,b` flag. The mapping from addresses to 
 
 ## What estol does with the file
 
-`docker compose -f FILE config --format json SERVICE...` resolves `extends`, `include`, anchors, variables and relative paths, and works without a daemon, so `estol check` still needs none. estol edits that JSON and gives it to `docker compose -p agentbed-<id> -f -` on stdin. It is never written to disk, because interpolated secrets are in it. estol stays standard library only: no YAML parser and no compose library.
+`docker compose --profile '*' -f FILE config --format json SERVICE...` resolves `extends`, `include`, anchors, variables and relative paths, and works without a daemon, so `estol check` still needs none. estol edits that JSON and gives it to `docker compose -p agentbed-<id> -f -` on stdin. It is never written to disk, because interpolated secrets are in it. estol stays standard library only: no YAML parser and no compose library.
 
 ### Rewritten
 
@@ -77,7 +77,7 @@ There is no `--compose FILE --services a,b` flag. The mapping from addresses to 
 | labels | `agentbed.v2.*` on containers, volumes and networks | clean-up without the file |
 | `restart: always`, `unless-stopped` | `no` | a restarted service has lost its data or hides a crash; `on-failure` is kept |
 | writable bind mounts | read-only, with a line in the log | two leases of one checkout would write to the same host files. A service that does need to write fails visibly |
-| `healthcheck` | `start_period` = `ready_timeout`, `start_interval` = 500 ms, if its own interval is longer | without an interval docker probes first after 30 s (checked: 30.1 s against 0.7 s) |
+| `healthcheck` | `start_period` = `ready_timeout`, `start_interval` = 500 ms, unless its own are longer or shorter; also for a check that comes with the image | without an interval docker probes first after 30 s (checked: 30.1 s against 0.7 s) |
 | memory limit | the profile's `memory`, in the one place the file uses | compose refuses different values in `mem_limit` and `deploy` |
 | `build`, `profiles`, `pull_policy` | removed | estol never builds or pulls |
 
@@ -121,7 +121,7 @@ estol cannot detect this problem in general. The documentation has to name the u
 - **Slow starts.** Today a service that is not `running` two minutes after creation condemns the lease, even with a live owner. A chain of slow services would be reaped by a neighbour while it starts. New label `agentbed.v2.start_by`: until then, `created` is not a fault. An older estol on the same daemon does not know the label.
 - **Jobs.** `once` services are left out of `agentbed.v2.services`, so an exited job is not a missing service, also for older binaries.
 - **Orphans.** A run killed between creating the network and the first container leaves a network with no container. `gc` and `up` must also list networks and volumes by label and expiry.
-- **Networks are limited.** Docker's default address pools held 30 more networks on the test machine. The default cap of 12 leases fits; `ESTOL_MAX` above about 25 does not, and `doctor` should say so.
+- **Networks are limited.** Docker's default address pools held 30 more networks on the test machine. The default cap of 12 leases fits; `ESTOL_MAX` above about 25 does not. The error when they run out says what to do; `doctor` does not warn yet.
 
 ## Golden images (step 2)
 
@@ -154,7 +154,7 @@ A harness that calls `docker compose exec db ...` finds its lease with `"COMPOSE
 ## Steps
 
 0. **Before compose (built):** admission by weight. The limit was computed from the new lease alone and running leases were only counted, so a heavy profile next to a light one was both wrongly refused and wrongly admitted. Compose leases are heavy and would hit this at once. Each lease now has a label `agentbed.v2.weight`; a new one is admitted when the sum fits.
-1. **Compose without golden images**, with `after_ready`. This alone replaces a queue: three MySQL 8.0 servers, Redis and a job were ready in 13.3 s from nothing. Against test runs of many minutes that is small.
+1. **Compose without golden images (built)**, with `after_ready`. This alone replaces a queue: three MySQL 8.0 servers, Redis and a job were ready in 13.3 s from nothing. Against test runs of many minutes that is small.
 2. **`snapshot` for compose services.** The same stack was ready in 4.2 s with two leases starting at once. Worth it when migrations are slow or runs are short.
 3. If asked for: `estol init --compose FILE` to write a first profile.
 
@@ -162,10 +162,10 @@ Tests for step 1: two leases of a file with fixed ports, `container_name`, a nam
 
 ## Open questions
 
-- **No memory limit in the file: error or default?** Proposed: an error. A default such as 512m would start Elasticsearch and then kill it; no limit at all would make admission meaningless. The cost is one number per service.
-- **Writable bind mounts: read-only or refused?** Proposed: read-only with a log line, because most files mount configuration without `:ro` and never write to it.
+- **No memory limit in the file: error or default?** Built as an error. A default such as 512m would start Elasticsearch and then kill it; no limit at all would make admission meaningless. The cost is one number per service.
+- **Writable bind mounts: read-only or refused?** Built as read-only with a log line, because most files mount configuration without `:ro` and never write to it.
 - **Jobs that only seed snapshot services** run again in every lease and have to be idempotent. Running them once during the golden build would be faster. Left out until someone needs it.
-- **Oldest supported versions.** Only one version was tried. `start_interval` needs Docker Engine 25; on older ones estol should leave the healthcheck alone.
+- **Oldest supported versions.** Only one version was tried. `start_interval` needs Docker Engine 25; on older ones estol leaves the healthcheck alone (not tried).
 
 ## What was checked
 
@@ -180,4 +180,4 @@ Linux container, 4 CPUs, 16 GiB, docker 29.10.1, compose 5.8.1, images `mysql:8.
 | the build of those three images after `migrate` (stop, copy, commit) | 15.2 s |
 | ElasticMQ with `SQS_PORT` | the queue URL carried the lease's port |
 
-Not checked: Elasticsearch, Kafka and Postgres through compose, macOS and colima, older compose versions, a real project's compose file. The last one should happen before step 1 is called done.
+Not checked: Elasticsearch, Kafka and Postgres through compose, macOS and colima, older compose versions, a real project's compose file. The last one is still open: step 1 was tried on a stack of the same shape (three MySQL 8.0, Redis, a job, ElasticMQ, RustFS), not on a real project.

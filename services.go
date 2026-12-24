@@ -43,6 +43,9 @@ type Svc struct {
 	entry  []string        // generic snapshot service, set by Up and Reset: the image's ENTRYPOINT and CMD, which the lease runs itself
 	cmd    []string        // once the data directory is filled
 	pin    map[int]int     // container port to the host port it must get again (Reset); nil: docker chooses
+
+	service string // kind compose: the name of the service in the compose file
+	once    bool   // kind compose: a job, which ends before the lease is ready
 }
 
 var (
@@ -91,6 +94,10 @@ func isSQL(kind string) bool { return kind == "postgres" || kind == "mysql" }
 // snapshot services have a golden image: their data directory is built once and copied per lease. A generic service has
 // one when the profile names its data directory.
 func (s Svc) snapshot() bool { return isSQL(s.Kind) || s.Snapshot != "" }
+
+// namedPorts says whether the service has {S_<port>_port} placeholders: generic, with the names the profile gives, and
+// compose, where the container port is the name.
+func (s Svc) namedPorts() bool { return s.Kind == "generic" || s.Kind == "compose" }
 
 type namedPort struct {
 	Name string
@@ -376,11 +383,14 @@ func (s Svc) validate() error {
 
 // placeholderSuffixes are the {name_suffix} values a service provides.
 func (s Svc) placeholderSuffixes() []string {
+	if len(s.cports()) == 0 { // a compose service that publishes nothing
+		return nil
+	}
 	out := []string{"host", "port", "addr"}
 	if isSQL(s.Kind) {
 		return append(out, "user", "password", "database", "dsn", "url")
 	}
-	if s.Kind == "generic" {
+	if s.namedPorts() {
 		for _, p := range s.cports() {
 			out = append(out, p.Name+"_port", p.Name+"_addr")
 		}
@@ -395,7 +405,7 @@ func (s Svc) values(hostPorts map[int]int) map[string]string {
 	for _, k := range s.placeholderSuffixes() {
 		v[s.Name+"_"+k] = ""
 	}
-	if hostPorts == nil {
+	if hostPorts == nil || len(s.cports()) == 0 {
 		return v
 	}
 	set := func(k, x string) { v[s.Name+"_"+k] = x }
@@ -404,7 +414,7 @@ func (s Svc) values(hostPorts map[int]int) map[string]string {
 	first := s.cports()[0].Port
 	set("port", strconv.Itoa(hostPorts[first]))
 	set("addr", addr(first))
-	if s.Kind == "generic" {
+	if s.namedPorts() {
 		for _, p := range s.cports() {
 			set(p.Name+"_port", strconv.Itoa(hostPorts[p.Port]))
 			set(p.Name+"_addr", addr(p.Port))

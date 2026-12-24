@@ -29,7 +29,7 @@ const usageText = `estol (Catalan for a fleet, said es-TOL): isolated Postgres, 
   estol golden [flags]                 build (or find) the golden image for the profile
   estol reset [flags] ID [SERVICE...]  put a lease's services with a golden image back to it, on the same ports; changed key_paths files are loaded first
   estol doctor                         check docker, the VM size and the images
-  estol check [--profile FILE]         read the profile without docker: services, placeholders, the env a lease would get
+  estol check [--profile FILE]         read the profile without a docker daemon: services, placeholders, the env a lease would get
   estol version                        print the version (also -v, --version)
 
 Common flags: --profile FILE (default: .estol.json, else .agentbed.json, found upwards)
@@ -632,6 +632,7 @@ func cmdGC(args []string) int {
 		return fail(err)
 	}
 	gone = append(gone, app.ReapBuildVolumes(time.Now())...)
+	gone = append(gone, app.ReapComposeLeftovers(time.Now())...)
 	n, _ := app.PruneGolden(*keep)
 	fmt.Printf("removed %d leases/builds, pruned %d golden images\n", len(gone), n)
 	return 0
@@ -703,7 +704,11 @@ func cmdDoctor(args []string) int {
 	if Env("MAX") != "" && app.MaxLeases > defaultMax(int(mem*1024)) {
 		fmt.Printf("  <- ESTOL_MAX=%d is above that: a busy suite on every lease could run the VM out of memory\n", app.MaxLeases)
 	}
-	if p, repo, err := LoadProfile(c.profile, "."); err == nil {
+	p, repo, err := LoadProfile(c.profile, ".")
+	if err == nil && p.Compose != nil {
+		p, _, _, err = app.D.resolveCompose(p, repo, nil)
+	}
+	if err == nil {
 		fmt.Printf("profile %q at %s\n", p.Name, repo)
 		for _, sv := range p.Svcs {
 			fmt.Printf("  %-8s %-8s image %-24s %v\n", sv.Name, sv.Kind, sv.Image, map[bool]string{true: "present", false: "MISSING (" + app.D.PullHint(sv.Image) + ")"}[app.D.ImageExists(sv.Image)])
@@ -727,6 +732,15 @@ func cmdCheck(args []string) int {
 	if err != nil {
 		return fail(err)
 	}
+	if p.Compose != nil { // needs the docker CLI and its compose plugin, but no daemon
+		var notes []string
+		if p, _, notes, err = (Docker{}).resolveCompose(p, repo, nil); err != nil {
+			return fail(err)
+		}
+		for _, n := range notes {
+			fmt.Println("note:", n)
+		}
+	}
 	fmt.Printf("profile %q at %s, %d service(s), %d reserved port(s)\n", p.Name, repo, len(p.Svcs), p.Ports)
 	hp := map[string]map[int]int{}
 	n := 40000
@@ -744,11 +758,20 @@ func cmdCheck(args []string) int {
 			ports = append(ports, strconv.Itoa(cp.Port))
 		}
 		hp[s.Name] = m
+		if len(ports) == 0 {
+			ports = []string{"none"}
+		}
 		snap := ""
 		if s.snapshot() {
 			snap = ", golden image"
 		}
+		if s.once {
+			snap = ", a job"
+		}
 		fmt.Printf("  %-12s %-8s %-28s memory %-5s container port %s%s\n", s.Name, s.Kind, s.Image, s.Memory, strings.Join(ports, ","), snap)
+	}
+	for _, c := range p.AfterReady {
+		fmt.Printf("  then, on this machine: %s\n", strings.Join(c, " "))
 	}
 	fmt.Printf("placeholders: %s\n", strings.Join(p.Placeholders(), " "))
 	ports := make([]int, p.Ports)

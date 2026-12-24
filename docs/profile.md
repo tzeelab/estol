@@ -11,8 +11,10 @@ A profile is a JSON file. `estol` looks for `.estol.json` (else `.agentbed.json`
 |---|---|---|---|
 | `name` | string: lowercase letters and digits, single `_` or `-` between them, at most 40 | none | yes |
 | `services` | object: service name to service (below). Names: a lowercase letter, then up to 11 lowercase letters or digits. At most 8 services | Postgres `pg` and Redis `redis` | no |
+| `compose` | object: `files` and `services`. Takes the services from your compose file; see [compose.md](compose.md) | none | no; not together with `services` or `migrate` |
 | `migrate` | list of commands, each a list of strings (no shell) | none | no; needs `key_paths` and a service with a golden image: Postgres, MySQL, or a generic service with `snapshot` |
 | `key_paths` | list of files or directories inside the repo (relative, no `..`) | none | yes if `migrate` is set |
+| `after_ready` | list of commands, each a list of strings (no shell). They run on your machine in every lease, once its services are ready and before your command, with the lease's environment. A failure ends the run with 125 | none | no |
 | `env` | object: variable name to a value with `{placeholders}` | none | no |
 | `ports` | integer 0 to 8: free host ports kept for your own servers (`{port0}` ...) | 0 | no |
 | `pg_image`, `pg_user`, `pg_password`, `pg_database`, `databases`, `init_sql_files`, `pg_args`, `pg_memory` | the older form of one Postgres service `pg` (see below): string, string, string, string, list, list, list, string | as for a Postgres service | no; not together with `services` |
@@ -51,6 +53,7 @@ Use these in the profile's `env`. `{lease}` is the lease id.
 - Every service: `{NAME_host}` (always `127.0.0.1`), `{NAME_port}`, `{NAME_addr}` (`127.0.0.1:PORT`). With several ports, "port" is the lowest container port.
 - Postgres and MySQL also: `{NAME_user}`, `{NAME_password}`, `{NAME_database}`, `{NAME_dsn}`, `{NAME_url}`. For Postgres, `dsn` and `url` are `postgres://user:password@127.0.0.1:PORT/database?sslmode=disable`. For MySQL, `dsn` is the Go form `user:password@tcp(127.0.0.1:PORT)/database` and `url` is `mysql://...`.
 - Generic services also: `{NAME_PORTNAME_port}` and `{NAME_PORTNAME_addr}` for each entry of `ports`.
+- Services of a compose file: `{NAME_<container port>_port}` and `_addr`, and `{project}`; see [compose.md](compose.md).
 - Inside a generic service's own `env`, `command` and `ready_cmd`: `{self_host}` and `{self_PORTNAME_port}`. Use them with a port declared as `0` for software that must know its published address (see `kafka.json`).
 
 Each `{name}` in an `env` value is replaced once. There is no nesting, no shell and no `$VAR`. An unknown name is an error when the profile loads. `migrate` commands get the same `env` table against the build container, where `{lease}` is `build`, the Postgres and MySQL values are set, and the other services and all `{portN}` are empty. A `migrate` command is an argument list run on the host in the repo directory, with your environment plus that table, once per golden build, with a 15 minute limit. estol prints each one before it runs it. `key_paths` (and the `init_sql_files`) decide when a golden image is rebuilt: list every file the migrations read.
@@ -65,5 +68,6 @@ Without `services`, the fields listed in the table (`pg_*`, `databases`, `init_s
 - `postgres-redis.json`: the older `pg_*` form (one Postgres, one Redis) with two reserved ports. It needs only the `postgres:16-alpine` and `redis:7-alpine` images.
 - `migrations.json`: a template for a service whose schema comes from migration files in a `migrations/` directory, applied on the host by the [`migrate`](https://github.com/golang-migrate/migrate) CLI (which must be installed). `estol check` accepts it; the migrate step itself was not run here.
 - `generic-stack.json`: MySQL, Redis and memcached; it needs only the `mysql:8.4`, `redis:7-alpine` and `memcached:alpine` images. A Docker test runs MySQL, Postgres and a generic memcached service together; the file itself was not run as it is.
+- `compose/`: a compose file with fixed ports, a named volume and a job, and the profile that runs it. It needs `postgres:16-alpine` and `redis:7-alpine`.
 - `kafka.json`: one Kafka 3.9 node as a generic service on a port estol picks. It starts empty. A Kafka lease like this one came up in 3.26 s median [2.13..3.27] (n=3) on the tested setup.
 - `mongo-snapshot.json`: MongoDB 7 with a `snapshot` of `/data/db`, loaded by a `migrate` command that runs `mongosh` in a throwaway `mongo:7` container on the docker host's network from `fixtures/seed.js` (a file you write: it is in `key_paths`, so a change to it builds a new golden image). The numbers of a profile of this shape are in [services.md](services.md#generic-services-with-a-snapshot). It needs `docker` on the host that estol uses, and that command assumes it talks to the same daemon as estol.

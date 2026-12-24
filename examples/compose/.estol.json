@@ -1,0 +1,15 @@
+{
+  "name": "compose-example",
+  "compose": {
+    "files": ["docker-compose.test.yml"],
+    "services": {
+      "db": {},
+      "cache": {"memory": "128m"},
+      "seed": {"service": "seed-cache", "memory": "64m", "once": true}
+    }
+  },
+  "env": {
+    "DATABASE_URL": "postgres://shop:shop@{db_addr}/shop?sslmode=disable",
+    "REDIS_ADDR": "{cache_addr}"
+  }
+}
