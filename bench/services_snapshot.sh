@@ -3,14 +3,15 @@
 # fixture, then `estol up` (the data is there when it returns) and `estol reset` (the same data back, on the same host
 # port). Times are wall clock of the estol command, one lease at a time. Repetition 0 is a warm-up and not reported.
 # Usage: services_snapshot.sh [N=3]   env: AB (estol binary, default ./estol), the daemon as in daemon.sh, SVCS ("mongo es"),
-#                                     SCALE (1: 400000 MongoDB documents, 25000 Elasticsearch documents), HOST_MIN_FREE (20)
+#                                     SCALE (1: 400000 MongoDB documents, 25000 Elasticsearch documents), HOST_MIN_FREE (20),
+#                                     MONGO_MEM_MIB (1024: memory limit of MongoDB; SCALE=5 needs 2048)
 # Each round of the golden build removes the golden image first, so the build time is a first use, not a cache hit.
 # Needs mongo:7 and docker.elastic.co/elasticsearch/elasticsearch:8.17.0 in the daemon (nothing is pulled), perl, python3,
 # and curl on the host (Elasticsearch is loaded from the host with _bulk; MongoDB through a throwaway mongo:7 container).
 set -u
 N=${1:-3}; HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/daemon.sh"
-SVCS=${SVCS:-"mongo es"}; SCALE=${SCALE:-1}; HOST_MIN_FREE=${HOST_MIN_FREE:-20}
+SVCS=${SVCS:-"mongo es"}; SCALE=${SCALE:-1}; HOST_MIN_FREE=${HOST_MIN_FREE:-20}; MMIB=${MONGO_MEM_MIB:-1024}
 tmp=$(mktemp -d) || exit 2
 ID=
 cleanup() { [ -z "$ID" ] || "$AB" down "$ID" >/dev/null 2>&1; rm -rf "$tmp"; }
@@ -34,8 +35,8 @@ for (let c = 0; c < 20; c++) {
   }
 }
 EOF
-  cat > .estol.json <<'EOF'
-{"name":"bench-snap-mongo","services":{"mongo":{"kind":"generic","image":"mongo:7","ports":{"mongo":27017},"memory":"1g","ready_timeout":90,
+  sed "s/__MEM__/${MMIB}m/" > .estol.json <<'EOF'
+{"name":"bench-snap-mongo","services":{"mongo":{"kind":"generic","image":"mongo:7","ports":{"mongo":27017},"memory":"__MEM__","ready_timeout":90,
   "command":["--wiredTigerCacheSizeGB","0.25"],"snapshot":"/data/db"}},
  "migrate":[["sh","-c","docker run -i --rm --pull never --network host mongo:7 mongosh --quiet --port \"$MONGO_PORT\" < fixtures/seed.js"]],
  "key_paths":["fixtures"],"env":{"MONGO_PORT":"{mongo_port}"}}

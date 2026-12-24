@@ -125,6 +125,21 @@ Measured with `bench/services_snapshot.sh 3`, wall time of the estol command, Mo
 
 The 332 MiB of MongoDB are the whole directory (journal and WiredTiger files), not the 51 + 18 MiB of data and indexes of the same data. An empty MongoDB lease took 0.75 s in the baseline of "Plain docker against estol", so the data adds 0.2 to 0.25 s. Elasticsearch gains little from the snapshot: the JVM start (6.2 to 7 s in these runs) is the same with or without data, so a snapshot saves only the load (1.76 s for these 25000 documents and 2.80 s for 125000, in "Loading data into a lease"), and a reset of Elasticsearch is a restart, not a faster restore. Each run counted the documents of the first collection or index after every `up` and after every `reset` and compared the host port: no wrong count, no changed port. Nothing was counted in the other collections and indices.
 
+#### Loading in every run against a snapshot (2026-12-24, v0.2.0)
+
+Both scripts were run again on the code of v0.2.0, same VM, n=5 after a warm-up, one container at a time, median [min..max]. "Load in every run" is `estol up` of an empty lease plus the load, added up per round (`bench/services_seed.sh 5`). "Snapshot" is `estol up` of a lease that already holds the data (`bench/services_snapshot.sh 5`). For MongoDB both use the same generator; for Elasticsearch the number of documents is the same, the fields are not.
+
+| data | load in every run | snapshot, `estol up` | snapshot, `estol reset` | building the image, once |
+|---|---|---|---|---|
+| MongoDB 7, 400000 documents | 2.96 s [2.94..3.06] | 0.97 s [0.96..1.04] | 1.14 s [1.12..1.18] | 7.02 s [6.65..7.98] |
+| MongoDB 7, 2000000 documents, `memory: 2g`, run 1 | 13.58 s [11.79..17.70] | 1.11 s [1.01..1.17] | 1.24 s [1.20..1.74] | 19.70 s [18.42..20.28] |
+| the same, run 2 | 12.52 s [11.83..18.51] | 1.16 s [0.97..1.53] | 1.35 s [1.19..1.62] | 19.25 s [18.02..19.45] |
+| Elasticsearch 8.17, 25000 documents | 7.92 s [7.66..9.01] | 6.86 s [6.50..7.19] | 7.01 s [6.80..7.63] | 11.77 s [11.10..12.29] |
+
+The machine was busy with other work during the two runs with 2000000 documents (load average 5 to 10), and the load varied by more than 5 s between rounds. The day before, on a quieter machine, loading the same data took 10.32 s [10.28..10.56] (n=3, "Loading data into a lease"). Where one figure is quoted, it is that lower one against the higher of the two snapshot medians: 10.32 s against 1.16 s. The two were not measured on the same day.
+
+The data directory of the 2000000 documents is 450 MiB. After every `up` and `reset` the documents of the first collection or index were counted: no wrong count and no changed host port in these runs. The command for the large set is `SVCS=mongo SCALE=5 MONGO_MEM_MIB=2048 bench/services_snapshot.sh 5`.
+
 ## Containers, labels, limits
 
 Every container of a lease is named `agentbed-<id>-<service>` (`<id>` is 8 hex characters) and carries the labels `agentbed.v2.lease`, `.service`, `.services` (every service name of the lease), `.profile`, `.created`, `.expires` (unix seconds), `.owner` (pid of the `estol run` process, 0 for `up`), `.ports` and `.weight` (the memory budget in MiB), and `agentbed.role=svc`. The last one overrides the `agentbed.role=build` that a golden image inherits from its build container.
