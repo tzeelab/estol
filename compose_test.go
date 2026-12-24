@@ -236,7 +236,7 @@ func TestComposeStateJudge(t *testing.T) {
 			t.Errorf("%s once=%v: got %d (%s) want %d", c.line, c.s.once, got, why, c.want)
 		}
 	}
-	db := Svc{Service: Service{Kind: "compose", Ports: map[string]int{"3306": 3306}}}
+	db := Svc{Kind: "compose", Ports: map[string]int{"3306": 3306}}
 	if got, why := (composeState{status: "running", health: "healthy", ports: map[int]int{3306: 1}}).judge(db, false); got != svcWaiting || !strings.Contains(why, "3306") {
 		t.Errorf("healthy, but the port does not answer: %d %s", got, why)
 	}

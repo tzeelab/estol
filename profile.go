@@ -7,10 +7,11 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -111,11 +112,7 @@ func (p *Profile) normalise() error {
 	if len(svcs) > 8 {
 		return fmt.Errorf("%d services: at most 8", len(svcs))
 	}
-	names := make([]string, 0, len(svcs))
-	for n := range svcs {
-		names = append(names, n)
-	}
-	sort.Strings(names)
+	names := slices.Sorted(maps.Keys(svcs))
 	p.Svcs = nil
 	for _, n := range names {
 		s := Svc{Name: n, Service: svcs[n]}
@@ -377,7 +374,7 @@ func GoldenKey(p Profile, repo string, imageIDs map[string]string) (string, erro
 		paths = append(paths, s.InitSQL...)
 	}
 	h.Write([]byte("\x00img:" + strings.Join(ids, ",")))
-	sort.Strings(paths)
+	slices.Sort(paths)
 	for _, kp := range paths {
 		root := filepath.Join(repo, kp)
 		if _, err := os.Stat(root); err != nil {

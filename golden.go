@@ -7,7 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -351,8 +351,8 @@ type goldenSet struct {
 // the old scheme, never one built in the last 24 hours (an Up that has the tags but has not started its containers yet
 // would fail). Pure, so it is unit tested.
 func pruneRefs(sets []*goldenSet, keep int, now time.Time) []string {
-	list := append([]*goldenSet{}, sets...)
-	sort.Slice(list, func(i, j int) bool { return list[i].newest.After(list[j].newest) })
+	list := slices.Clone(sets)
+	slices.SortFunc(list, func(a, b *goldenSet) int { return b.newest.Compare(a.newest) }) // newest first
 	var out []string
 	kept := 0
 	for _, s := range list {
@@ -376,7 +376,7 @@ func (a *App) PruneGolden(keep int) (int, error) {
 		return 0, err
 	}
 	byProfile := map[string]map[string]*goldenSet{}
-	for _, line := range strings.Split(out, "\n") {
+	for line := range strings.SplitSeq(out, "\n") {
 		f := strings.Split(line, "|")
 		if len(f) != 2 || f[0] == "" || f[1] == "<none>" {
 			continue

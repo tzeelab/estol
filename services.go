@@ -1,11 +1,13 @@
 package main
 
 import (
+	"cmp"
 	"fmt"
+	"maps"
 	"net"
 	"path"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -129,12 +131,7 @@ func portOrder(ports map[string]int) []string {
 	for n := range ports {
 		names = append(names, n)
 	}
-	sort.Slice(names, func(i, j int) bool {
-		if ports[names[i]] != ports[names[j]] {
-			return ports[names[i]] < ports[names[j]]
-		}
-		return names[i] < names[j]
-	})
+	slices.SortFunc(names, func(a, b string) int { return cmp.Or(cmp.Compare(ports[a], ports[b]), strings.Compare(a, b)) })
 	return names
 }
 
@@ -151,12 +148,10 @@ func (s Svc) resolve(pick func() (int, error)) (Svc, error) {
 	if len(picks) == 0 {
 		return s, nil
 	}
-	sort.Strings(picks)
+	slices.Sort(picks)
 	r := s
 	r.Ports = map[string]int{}
-	for n, p := range s.Ports {
-		r.Ports[n] = p
-	}
+	maps.Copy(r.Ports, s.Ports)
 	r.picked = map[string]bool{}
 	for _, n := range picks {
 		p, err := pick()
@@ -277,7 +272,7 @@ func (s Svc) applicable() error {
 			for k := range allowed {
 				ok = append(ok, k)
 			}
-			sort.Strings(ok)
+			slices.Sort(ok)
 			return fmt.Errorf("service %s: %s does not apply to kind %s (it takes: %s)", s.Name, f, s.Kind, strings.Join(ok, ", "))
 		}
 	}
@@ -457,20 +452,12 @@ func (s Svc) agentEnv(hostPorts map[int]int) map[string]string {
 func tmpfsSize(mem string) string { return strconv.Itoa(tmpfsMiB(mem)) + "m" }
 
 func tmpfsMiB(mem string) int {
-	n := memoryMiB(mem) - 192
-	if n < 128 {
-		n = 128
-	}
-	return n
+	return max(memoryMiB(mem)-192, 128)
 }
 
 // envArgs are the -e options of a generic service, placeholders of its own filled in.
 func (s Svc) envArgs() []string {
-	keys := make([]string, 0, len(s.Env))
-	for k := range s.Env {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
+	keys := slices.Sorted(maps.Keys(s.Env))
 	var out []string
 	for _, k := range keys {
 		v, _ := s.selfValue(s.Env[k])

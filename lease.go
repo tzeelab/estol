@@ -6,10 +6,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	mrand "math/rand"
+	"maps"
+	mrand "math/rand/v2"
 	"net"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -118,7 +119,7 @@ func unixTime(s string) time.Time {
 
 func splitInts(s string) []int {
 	var out []int
-	for _, p := range strings.Split(s, ",") {
+	for p := range strings.SplitSeq(s, ",") {
 		if n := atoi(p); n > 0 {
 			out = append(out, n)
 		}
@@ -139,7 +140,7 @@ func (a *App) List() (leases []Lease, builds []Lease, err error) {
 // parsePS reads `docker ps --format psFmt` lines. Pure, so it is unit tested.
 func parsePS(out string) (leases []Lease, builds []Lease) {
 	m := map[string]*Lease{}
-	for _, line := range strings.Split(out, "\n") {
+	for line := range strings.SplitSeq(out, "\n") {
 		f := strings.Split(line, "|")
 		if len(f) != 21 || !strings.HasPrefix(f[0], "agentbed-") {
 			continue
@@ -208,7 +209,7 @@ func parsePS(out string) (leases []Lease, builds []Lease) {
 		}
 		leases = append(leases, *l)
 	}
-	sort.Slice(leases, func(i, j int) bool { return leases[i].ID < leases[j].ID })
+	slices.SortFunc(leases, func(a, b Lease) int { return strings.Compare(a.ID, b.ID) })
 	return leases, builds
 }
 
@@ -249,17 +250,13 @@ func (l Lease) hostPorts() []int {
 			out = append(out, hp)
 		}
 	}
-	sort.Ints(out)
+	slices.Sort(out)
 	return out
 }
 
 // servicePorts is the "pg:41001 redis:41002" text of `ls`.
 func (l Lease) servicePorts() string {
-	names := make([]string, 0, len(l.Svc))
-	for n := range l.Svc {
-		names = append(names, n)
-	}
-	sort.Strings(names)
+	names := slices.Sorted(maps.Keys(l.Svc))
 	var parts []string
 	for _, n := range names {
 		var hp []string
@@ -267,7 +264,7 @@ func (l Lease) servicePorts() string {
 		for cp := range l.Svc[n].Ports {
 			cps = append(cps, cp)
 		}
-		sort.Ints(cps)
+		slices.Sort(cps)
 		for _, cp := range cps {
 			hp = append(hp, strconv.Itoa(l.Svc[n].Ports[cp]))
 		}
@@ -371,7 +368,7 @@ func (a *App) ReapBuildVolumes(now time.Time) []string {
 	if err != nil {
 		return nil
 	}
-	for _, line := range strings.Split(out, "\n") {
+	for line := range strings.SplitSeq(out, "\n") {
 		if f := strings.Fields(line); len(f) == 2 && now.After(unixTime(f[1])) {
 			if _, err := a.cleanup().Run(60*time.Second, "volume", "rm", "-f", f[0]); err == nil {
 				gone = append(gone, f[0])
@@ -404,7 +401,7 @@ func (a *App) Down(id string) error {
 	}
 	var names []string
 	compose := false
-	for _, f := range strings.Fields(out) {
+	for f := range strings.FieldsSeq(out) {
 		n, project, _ := strings.Cut(f, "|")
 		if strings.HasPrefix(n, "agentbed-"+id+"-") { // the filter is a substring match
 			names = append(names, n)
@@ -595,8 +592,8 @@ func portFree(p int) bool {
 
 // freePortIn picks a random free port in [lo, lo+n) that is not in used.
 func freePortIn(used map[int]bool, lo, n int) (int, error) {
-	for i := 0; i < 300; i++ {
-		p := lo + mrand.Intn(n)
+	for range 300 {
+		p := lo + mrand.IntN(n)
 		if !used[p] && portFree(p) {
 			return p, nil
 		}
@@ -619,7 +616,7 @@ func freshID(leases []Lease, gen func() string) (string, error) {
 	for _, l := range leases {
 		taken[l.ID] = true
 	}
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		if id := gen(); !taken[id] {
 			return id, nil
 		}
@@ -710,7 +707,7 @@ func (a *App) volumeTmpfs(image string, covered []string) []string {
 			paths = append(paths, v)
 		}
 	}
-	sort.Strings(paths)
+	slices.Sort(paths)
 	return paths
 }
 
@@ -780,11 +777,7 @@ func (a *App) Up(o UpOpts) (*Result, error) {
 		}
 	}
 	var parts []string
-	names := make([]string, 0, len(res.Services))
-	for n := range res.Services {
-		names = append(names, n)
-	}
-	sort.Strings(names)
+	names := slices.Sorted(maps.Keys(res.Services))
 	for _, n := range names {
 		if s := res.Services[n]; s.Port > 0 {
 			parts = append(parts, fmt.Sprintf("%s :%d", n, s.Port))
@@ -798,9 +791,7 @@ func (a *App) Up(o UpOpts) (*Result, error) {
 // when that comes from --host, --context or the config file, so that a command that runs docker reaches it.
 func (a *App) hostEnv(env map[string]string) map[string]string {
 	out := make(map[string]string, len(env)+1)
-	for k, v := range env {
-		out[k] = v
-	}
+	maps.Copy(out, env)
 	switch {
 	case a.D.Host != "":
 		out["DOCKER_HOST"] = a.D.Host
@@ -847,7 +838,7 @@ func reservePorts(leases []Lease, n int) (used map[int]bool, ports []int, err er
 			used[q] = true
 		}
 	}
-	for i := 0; i < n; i++ {
+	for range n {
 		q, err := freePort(used)
 		if err != nil {
 			return nil, nil, err
@@ -1007,7 +998,7 @@ func hostPort(d Docker, name, inner string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	for _, line := range strings.Split(out, "\n") {
+	for line := range strings.SplitSeq(out, "\n") {
 		if i := strings.LastIndex(line, ":"); i >= 0 && !strings.HasPrefix(line, "[") {
 			if n := atoi(strings.TrimSpace(line[i+1:])); n > 0 {
 				return n, nil
@@ -1163,9 +1154,7 @@ func (a *App) result(p Profile, id string, ports []int, exp time.Time, hp map[st
 	env["ESTOL_LEASE"] = id
 	res := &Result{ID: id, Profile: p.Name, Ports: ports, Expires: exp, Env: env, Services: map[string]SvcInfo{}}
 	for _, s := range p.Svcs {
-		for k, v := range s.agentEnv(hp[s.Name]) {
-			env[k] = v
-		}
+		maps.Copy(env, s.agentEnv(hp[s.Name]))
 		v := s.values(hp[s.Name])
 		info := SvcInfo{Kind: s.Kind, Port: atoi(v[s.Name+"_port"]), Addr: v[s.Name+"_addr"], DSN: v[s.Name+"_dsn"]}
 		if s.namedPorts() {
@@ -1197,11 +1186,9 @@ func leaseValues(p Profile, id string, hp map[string]map[int]int, ports []int) m
 		v["project"] = composeProject(id)
 	}
 	for _, s := range p.Svcs {
-		for k, x := range s.values(hp[s.Name]) {
-			v[k] = x
-		}
+		maps.Copy(v, s.values(hp[s.Name]))
 	}
-	for i := 0; i < 8; i++ {
+	for i := range 8 {
 		v["port"+strconv.Itoa(i)] = ""
 		if i < len(ports) {
 			v["port"+strconv.Itoa(i)] = strconv.Itoa(ports[i])

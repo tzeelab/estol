@@ -4,11 +4,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -42,12 +43,7 @@ const (
 func composeProject(id string) string { return "agentbed-" + id }
 
 func (c Compose) names() []string {
-	out := make([]string, 0, len(c.Services))
-	for n := range c.Services {
-		out = append(out, n)
-	}
-	sort.Strings(out)
-	return out
+	return slices.Sorted(maps.Keys(c.Services))
 }
 
 // target is the name in the compose file of the service the profile calls n.
@@ -162,12 +158,7 @@ func str(v any) string {
 }
 
 func sortedKeys(m object) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
+	return slices.Sorted(maps.Keys(m))
 }
 
 // readCompose is the resolved model of the profile's services and what they depend on. It needs no daemon.
@@ -186,7 +177,7 @@ func (d Docker) readCompose(c Compose, repo string, env []string) (model object,
 	if err != nil {
 		return nil, nil, wrapErr(err, "reading %s", strings.Join(c.Files, ", "))
 	}
-	for _, l := range strings.Split(errOut, "\n") {
+	for l := range strings.SplitSeq(errOut, "\n") {
 		if m := composeMsgRe.FindStringSubmatch(l); m != nil {
 			if s, err := strconv.Unquote(m[1]); err == nil {
 				warnings = append(warnings, s)
@@ -268,7 +259,7 @@ func checkCompose(model object, c Compose) (svcs []Svc, notes, problems []string
 		}
 		reached[n] = true
 		hard, _ := needs(obj(all[n]))
-		sort.Strings(hard)
+		slices.Sort(hard)
 		for _, h := range hard {
 			if listed[h] == "" && !reached[h] {
 				bad(h, "%s needs it: list it in the profile's compose services too", n)
@@ -303,7 +294,7 @@ func checkCompose(model object, c Compose) (svcs []Svc, notes, problems []string
 			continue // reported above
 		}
 		s, conf := obj(all[cn]), c.Services[n]
-		v := Svc{Name: n, service: cn, once: conf.Once || jobs[cn], Service: Service{Kind: "compose", Image: str(s["image"]), ReadyTimeout: conf.ReadyTimeout}}
+		v := Svc{Name: n, service: cn, once: conf.Once || jobs[cn], Kind: "compose", Image: str(s["image"]), ReadyTimeout: conf.ReadyTimeout}
 		if v.ReadyTimeout == 0 {
 			v.ReadyTimeout = 60
 		}
@@ -427,17 +418,12 @@ func checkCompose(model object, c Compose) (svcs []Svc, notes, problems []string
 	if len(readOnly) > 0 {
 		notes = append(notes, "mounted read-only, though the compose file has them writable (the leases of a checkout share these files): "+strings.Join(readOnly, ", "))
 	}
-	sort.Slice(svcs, func(i, j int) bool { return svcs[i].Name < svcs[j].Name })
+	slices.SortFunc(svcs, func(a, b Svc) int { return strings.Compare(a.Name, b.Name) })
 	return svcs, notes, problems
 }
 
 func sortedVars(m map[string]int) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
+	return slices.Sorted(maps.Keys(m))
 }
 
 // reachesDocker says whether a mount of path gives a container the docker socket: the socket itself, or a directory above it.
@@ -478,9 +464,7 @@ func composeMemory(s object) string {
 func rewriteCompose(model object, svcs []Svc, l Lease, pins map[string]map[int]int, imageHealth map[string]bool, fastStart bool) {
 	labels := func(old any, svc string) object {
 		m := object{}
-		for k, v := range obj(old) {
-			m[k] = v
-		}
+		maps.Copy(m, obj(old))
 		for _, kv := range l.labels(svc) {
 			k, v, _ := strings.Cut(kv, "=")
 			m[k] = v
@@ -554,9 +538,7 @@ func rewriteCompose(model object, svcs []Svc, l Lease, pins map[string]map[int]i
 // interval, 30 s by default. What the check runs, and how often once the service is healthy, do not change.
 func quickHealth(h object, start time.Duration) object {
 	out := object{}
-	for k, v := range h {
-		out[k] = v
-	}
+	maps.Copy(out, h)
 	if t := list(h["test"]); out["disable"] == true || (len(t) > 0 && str(t[0]) == "NONE") {
 		return out
 	}
@@ -869,7 +851,7 @@ func (a *App) ReapComposeLeftovers(now time.Time) []string {
 		if err != nil {
 			return nil
 		}
-		for _, l := range strings.Fields(out) {
+		for l := range strings.FieldsSeq(out) {
 			id, created, _ := strings.Cut(l, "|")
 			young[id] = now.Sub(unixTime(created)) < 2*time.Minute // its containers may be about to be created
 		}

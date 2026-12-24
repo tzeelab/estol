@@ -6,10 +6,11 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"os/signal"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -439,7 +440,7 @@ func killGroup(pgid int) {
 	if syscall.Kill(-pgid, syscall.SIGTERM) != nil {
 		return // nothing left
 	}
-	for i := 0; i < 20; i++ {
+	for range 20 {
 		time.Sleep(100 * time.Millisecond)
 		if syscall.Kill(-pgid, 0) != nil {
 			return
@@ -452,8 +453,7 @@ func exitCode(err error) int {
 	if err == nil {
 		return 0
 	}
-	var ee *exec.ExitError
-	if errors.As(err, &ee) {
+	if ee, ok := errors.AsType[*exec.ExitError](err); ok {
 		if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
 			return 128 + int(ws.Signal())
 		}
@@ -499,11 +499,7 @@ func cmdUp(args []string) int {
 		fmt.Println(string(b))
 		return 0
 	}
-	keys := make([]string, 0, len(res.Env))
-	for k := range res.Env {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
+	keys := slices.Sorted(maps.Keys(res.Env))
 	for _, k := range keys {
 		fmt.Printf("export %s=%s\n", k, shq(res.Env[k]))
 	}
@@ -665,11 +661,7 @@ func cmdGolden(args []string) int {
 		fmt.Fprintln(os.Stderr, "estol: this profile has no service with a golden image (postgres, mysql, or generic with snapshot)")
 		return 0
 	}
-	names := make([]string, 0, len(tags))
-	for n := range tags {
-		names = append(names, n)
-	}
-	sort.Strings(names)
+	names := slices.Sorted(maps.Keys(tags))
 	for _, n := range names { // one image: just its tag, as before; several: "service tag" lines
 		if len(names) == 1 {
 			fmt.Println(tags[n])
@@ -782,11 +774,7 @@ func cmdCheck(args []string) int {
 	if err != nil {
 		return fail(err)
 	}
-	keys := make([]string, 0, len(env))
-	for k := range env {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
+	keys := slices.Sorted(maps.Keys(env))
 	fmt.Println("env of a lease (sample ports):")
 	for _, k := range keys {
 		fmt.Printf("  %s=%s\n", k, env[k])

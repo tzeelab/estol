@@ -27,8 +27,8 @@ func Env(name string) string {
 // binary in a nested run may still read the old names.
 func withLegacyNames(env map[string]string) {
 	for k, v := range env {
-		if strings.HasPrefix(k, "ESTOL_") {
-			env["AGENTBED_"+strings.TrimPrefix(k, "ESTOL_")] = v
+		if after, ok := strings.CutPrefix(k, "ESTOL_"); ok {
+			env["AGENTBED_"+after] = v
 		}
 	}
 }

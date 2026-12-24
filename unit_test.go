@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -135,7 +137,7 @@ func TestRunHostKillsTheWholeTreeOnInterrupt(t *testing.T) {
 // processEnded waits up to 5 s for a process to end: kill(pid, 0) fails, or it is a zombie that init has not reaped yet
 // (a moment under load; for ever in a container without an init process). A process that is really alive after 5 s is not.
 func processEnded(pid int) bool {
-	for i := 0; i < 50; i++ {
+	for range 50 {
 		if syscall.Kill(pid, 0) != nil {
 			return true
 		}
@@ -256,7 +258,7 @@ func TestFreePortAvoidsUsed(t *testing.T) {
 			used[p] = true
 		}
 	}
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		if p, err := freePortIn(used, lo, 10); err != nil || (p != lo+3 && p != lo+7) {
 			t.Fatalf("got %d %v", p, err)
 		}
@@ -627,9 +629,7 @@ func TestLegacyProfileIsServicesPgAndRedis(t *testing.T) {
 	hp := map[string]map[int]int{"pg": {5432: 41002}, "redis": {6379: 41003}}
 	env := map[string]string{}
 	for _, s := range old.Svcs {
-		for k, v := range s.agentEnv(hp[s.Name]) {
-			env[k] = v
-		}
+		maps.Copy(env, s.agentEnv(hp[s.Name]))
 	}
 	for k, v := range map[string]string{"ESTOL_PG_PORT": "41002", "ESTOL_PG_DSN": "postgres://u:p@127.0.0.1:41002/d?sslmode=disable", "ESTOL_REDIS_ADDR": "127.0.0.1:41003"} {
 		if env[k] != v {
@@ -1311,5 +1311,13 @@ func TestSnapshotFieldIsRefusedWhereItMeansNothing(t *testing.T) {
 		if _, _, err := LoadProfile(write(t, d, "bad.json", body), d); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: want error containing %q, got %v", body, want, err)
 		}
+	}
+}
+
+// portOrder: the number the profile gives first (0 = "pick" first), then the name.
+func TestPortOrder(t *testing.T) {
+	got := portOrder(map[string]int{"web": 8080, "b": 0, "a": 0, "admin": 3000})
+	if want := []string{"a", "b", "admin", "web"}; !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
 	}
 }

@@ -110,14 +110,12 @@ func TestDockerParallelIsolation(t *testing.T) {
 	errs := make([]error, n)
 	times := make([]time.Duration, n)
 	var wg sync.WaitGroup
-	for i := 0; i < n; i++ {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
+	for i := range n {
+		wg.Go(func() {
 			s := time.Now()
 			res[i], errs[i] = a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: time.Hour, OwnerPID: os.Getpid()})
 			times[i] = time.Since(s)
-		}(i)
+		})
 	}
 	wg.Wait()
 	for i, e := range errs {
@@ -435,7 +433,7 @@ func allLeases(a *App) []Lease { ls, _, _ := a.List(); return ls }
 
 func lastLine(out, prefix string) string {
 	r := ""
-	for _, l := range strings.Split(out, "\n") {
+	for l := range strings.SplitSeq(out, "\n") {
 		if strings.HasPrefix(l, prefix) {
 			r = l
 		}
@@ -455,7 +453,7 @@ func waitFor(t *testing.T, d time.Duration, f func() bool) {
 
 func gone(t *testing.T, pattern string) {
 	t.Helper()
-	for i := 0; i < 30; i++ {
+	for range 30 {
 		if out, _ := exec.Command("pgrep", "-f", pattern).Output(); len(out) == 0 {
 			return
 		}
@@ -580,11 +578,9 @@ func TestDockerMySQLPostgresAndGenericService(t *testing.T) {
 	var wg sync.WaitGroup
 	errs := make([]error, 2)
 	for i := range res {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
+		wg.Go(func() {
 			res[i], errs[i] = a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: time.Hour, OwnerPID: os.Getpid()})
-		}(i)
+		})
 	}
 	wg.Wait()
 	for i, e := range errs {
@@ -691,11 +687,9 @@ func TestDockerKafkaAdvertisesItsPublishedPort(t *testing.T) {
 	errs := make([]error, 2)
 	var wg sync.WaitGroup
 	for i := range res {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
+		wg.Go(func() {
 			res[i], errs[i] = a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: time.Hour, OwnerPID: os.Getpid()})
-		}(i)
+		})
 	}
 	wg.Wait()
 	for i, e := range errs {
@@ -764,11 +758,9 @@ func TestDockerOtherServicesAsGeneric(t *testing.T) {
 			errs := make([]error, 2)
 			var wg sync.WaitGroup
 			for i := range res {
-				wg.Add(1)
-				go func(i int) {
-					defer wg.Done()
+				wg.Go(func() {
 					res[i], errs[i] = a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: time.Hour, OwnerPID: os.Getpid()})
-				}(i)
+				})
 			}
 			wg.Wait()
 			for i, e := range errs {

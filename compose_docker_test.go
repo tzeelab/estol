@@ -98,11 +98,9 @@ func TestDockerComposeLeasesDoNotTouchEachOther(t *testing.T) {
 	var wg sync.WaitGroup
 	t0 := time.Now()
 	for i := range res {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			res[i], errs[i] = a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: time.Hour, OwnerPID: os.Getpid(), Wait: time.Minute})
-		}()
+		})
 	}
 	wg.Wait()
 	for _, err := range errs {
