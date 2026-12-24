@@ -1,33 +1,34 @@
 name: ci
-on: [push, pull_request]
+# Runs on pull requests and on pushes to main, not on every push to every branch (a pull request would run twice).
+# By hand (Actions > ci > Run workflow) for a branch that has no pull request yet.
+on:
+  push: {branches: [main]}
+  pull_request:
+  workflow_dispatch:
 permissions: {contents: read}
+concurrency:
+  group: ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}   # every commit of main has its own run
+  cancel-in-progress: true   # a newer push to a branch replaces the run of its older commit
 jobs:
   test:
     strategy:
-      fail-fast: false   # one failing combination must not hide the others
-      matrix: {os: [ubuntu-latest, macos-latest], go: ['1.23', '1.24', 'stable']}
+      fail-fast: false   # a failure on one system must not hide the other
+      matrix: {os: [ubuntu-latest, macos-latest]}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
-        with: {go-version: '${{ matrix.go }}'}
+        with: {go-version-file: go.mod}   # the Go version go.mod asks for: the oldest one the code builds with
       - run: test -z "$(gofmt -l .)"
       - run: go build -o "$RUNNER_TEMP/estol" . && "$RUNNER_TEMP/estol" version
       - run: go vet ./... && go vet -tags docker ./...
       # -race only on Linux: it adds little on macOS and doubles the time of a runner that costs ten times as much
       - run: go test -count=1 ${{ runner.os == 'Linux' && '-race' || '' }} ./...
-  site:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: python3 scripts/check_site.py
-  cross:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with: {go-version: stable}
-      - run: |
+      # the checks that do not depend on the system run once, on Linux
+      - if: ${{ !cancelled() && runner.os == 'Linux' }}   # also after a failing step above: one run shows every failure
+        run: python3 scripts/check_site.py
+      - if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: |
           for t in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
             CGO_ENABLED=0 GOOS=${t%/*} GOARCH=${t#*/} go build -trimpath -o /dev/null . || exit 1
           done
