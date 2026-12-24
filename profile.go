@@ -184,7 +184,7 @@ func (p *Profile) validate() error {
 		return fmt.Errorf("migrate needs key_paths: the files it reads, so the golden image is rebuilt when they change (otherwise a stale image is reused for ever)")
 	}
 	if len(p.Migrate) > 0 && len(p.snapshotSvcs()) == 0 {
-		return fmt.Errorf("migrate needs a postgres or mysql service to run against")
+		return fmt.Errorf("migrate needs a service with a golden image to run against: postgres, mysql, or a generic service with a snapshot")
 	}
 	return nil
 }

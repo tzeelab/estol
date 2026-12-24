@@ -312,7 +312,7 @@ func pidAlive(pid int) bool {
 	return err == nil || err == syscall.EPERM
 }
 
-// Reap removes dead leases and expired build containers. It returns the ids removed.
+// Reap removes dead leases and expired build containers. It returns the ids removed. It returns the ids removed.
 func (a *App) Reap(now time.Time) ([]string, error) {
 	leases, builds, err := a.List()
 	if err != nil {
@@ -336,6 +336,25 @@ func (a *App) Reap(now time.Time) ([]string, error) {
 		}
 	}
 	return gone, nil
+}
+
+// ReapBuildVolumes removes the named volumes of generic snapshot builds that crashed: a finished or interrupted build
+// removes its own, and one still within its 45 minutes is left alone. gc runs it, and Up does not: it is one more docker
+// call under the admission lock, for a leftover that only a crash makes.
+func (a *App) ReapBuildVolumes(now time.Time) []string {
+	var gone []string
+	out, err := a.cleanup().Run(30*time.Second, "volume", "ls", "--filter", "label="+lRole+"=build", "--format", `{{.Name}} {{.Label "`+lExpires+`"}}`)
+	if err != nil {
+		return nil
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if f := strings.Fields(line); len(f) == 2 && now.After(unixTime(f[1])) {
+			if _, err := a.cleanup().Run(60*time.Second, "volume", "rm", "-f", f[0]); err == nil {
+				gone = append(gone, f[0])
+			}
+		}
+	}
+	return gone
 }
 
 // cleanup is docker without the interrupt signal: removing what we made must still work after Ctrl-C.
@@ -370,6 +389,115 @@ func (a *App) Down(id string) error {
 	}
 	_, err = d.Run(120*time.Second, append([]string{"rm", "-f", "-v"}, names...)...)
 	return err
+}
+
+// Reset puts the services of a lease that have a golden image back to the state of that image, on the same host ports,
+// with the same labels and the same expiry: what a test that changed its data needs before the next one. Files named by
+// key_paths that changed since the lease was made are built into a new golden image first, which is how a changed
+// fixture is loaded. names empty: every service with a golden image. A service that is not running has no known host
+// ports (they were chosen by docker), so it cannot be reset; use down and up. The containers are replaced one after
+// another under the admission lock, so that no other estol takes the lease for broken between the removal and the start.
+// The names of the services reset so far are returned even with an error.
+func (a *App) Reset(p Profile, repo, id string, names []string) ([]string, error) {
+	if !idRe.MatchString(id) {
+		return nil, fmt.Errorf("lease id %q is not 8 hex characters", id)
+	}
+	// plan reads the lease and checks that every service to reset is running with all its ports known.
+	plan := func() (*Lease, []Svc, error) {
+		l, err := a.Find(id)
+		if err != nil {
+			return nil, nil, err
+		}
+		if l == nil {
+			return nil, nil, errNoLease
+		}
+		if l.Legacy {
+			return nil, nil, fmt.Errorf("lease %s was made by an older version: down and up", id)
+		}
+		if l.Profile != p.Name {
+			return nil, nil, fmt.Errorf("lease %s is of profile %q, not %q (--profile says which file; run reset in the repository that made the lease)", id, l.Profile, p.Name)
+		}
+		var todo []Svc
+		if len(names) == 0 {
+			todo = p.snapshotSvcs()
+		}
+		for _, n := range names {
+			found := false
+			for _, s := range p.snapshotSvcs() {
+				if s.Name == n {
+					todo, found = append(todo, s), true
+				}
+			}
+			if !found {
+				return nil, nil, fmt.Errorf("service %q has no golden image in this profile: only a service with a golden image can be reset (postgres, mysql, and generic services with snapshot)", n)
+			}
+		}
+		if len(todo) == 0 {
+			return nil, nil, fmt.Errorf("the profile has no service with a golden image")
+		}
+		for i, s := range todo {
+			st := l.Svc[s.Name]
+			ok := st != nil && st.State == "running"
+			for _, cp := range s.cports() {
+				ok = ok && st.Ports[cp.Port] > 0
+			}
+			if !ok {
+				return nil, nil, fmt.Errorf("service %s of lease %s is not running with every port published, so its host ports are not known: down and up", s.Name, id)
+			}
+			if todo[i], err = a.imageExec(s); err != nil {
+				return nil, nil, err
+			}
+			todo[i].pin = st.Ports
+		}
+		return l, todo, nil
+	}
+	if _, _, err := plan(); err != nil { // fail early, before a golden build
+		return nil, err
+	}
+	golden, err := a.EnsureGolden(p, repo)
+	if err != nil {
+		return nil, err
+	}
+	owners, err := a.goldenOwners(p, golden)
+	if err != nil {
+		return nil, err
+	}
+	extra := a.volumeSets(p, golden)
+	lk, err := LockFile(a.State+"/admit.lock", 2*time.Minute, a.Stop)
+	if err != nil {
+		return nil, err
+	}
+	locked := true
+	defer func() {
+		if locked {
+			lk.Unlock()
+		}
+	}()
+	l, todo, err := plan() // the golden build may have taken minutes: the lease may be gone, or its services too
+	if err != nil {
+		return nil, err
+	}
+	hp := map[string]map[int]int{}
+	var done []string
+	for _, s := range todo {
+		labels := []string{vLease + "=" + id, vService + "=" + s.Name, vServices + "=" + strings.Join(l.Want, ","), vProfile + "=" + l.Profile,
+			vCreated + "=" + strconv.FormatInt(l.Created.Unix(), 10), vExpires + "=" + strconv.FormatInt(l.Expires.Unix(), 10),
+			vOwner + "=" + strconv.Itoa(l.OwnerPID), vPorts + "=" + joinInts(l.Ports)}
+		name := svcContainer(id, s.Name)
+		d := a.cleanup() // an interrupt between the removal and the start would leave the lease with a container missing
+		if _, err := d.Run(120*time.Second, "rm", "-f", "-v", name); err != nil {
+			return done, wrapErr(err, "service %s", s.Name)
+		}
+		if _, err := d.Run(120*time.Second, runArgs(s, name, golden[s.Name], owners[s.Name], labels, extra[s.Name])...); err != nil {
+			return done, wrapErr(err, "service %s (its container is gone; its host ports %v may have been taken meanwhile: down and up)", s.Name, s.pin)
+		}
+		hp[s.Name] = s.pin
+		done = append(done, s.Name)
+	}
+	lk.Unlock()
+	locked = false
+	err = a.waitAll(todo, func(s Svc) string { return svcContainer(id, s.Name) }, hp, func(s Svc) time.Duration { return time.Duration(s.ReadyTimeout) * time.Second })
+	return done, err
 }
 
 // Find returns the lease with this id, or nil.
@@ -559,6 +687,53 @@ func (a *App) volumeTmpfs(image string, covered []string) []string {
 	return paths
 }
 
+// goldenOwners reads the uid:gid each snapshot service runs as from its golden image.
+func (a *App) goldenOwners(p Profile, golden map[string]string) (map[string]string, error) {
+	owners := map[string]string{}
+	for _, s := range p.snapshotSvcs() {
+		owner, err := a.D.Run(30*time.Second, "image", "inspect", "--format", `{{index .Config.Labels "agentbed.uid"}}`, golden[s.Name])
+		if err != nil || !ownerRe.MatchString(owner) {
+			return nil, fmt.Errorf("golden image %s has no %s uid label (%q): remove it with docker rmi and retry", golden[s.Name], s.Name, owner)
+		}
+		owners[s.Name] = owner
+	}
+	return owners, nil
+}
+
+// volumeSets lists, for each service, the tmpfs for the VOLUME paths of its image.
+func (a *App) volumeSets(p Profile, golden map[string]string) map[string][]string {
+	extra := map[string][]string{}
+	for _, s := range p.Svcs {
+		covered := append([]string{}, s.Tmpfs...)
+		img := s.Image
+		if s.snapshot() {
+			covered, img = append(covered, s.dataDir()), golden[s.Name]
+		}
+		extra[s.Name] = a.volumeTmpfs(img, covered)
+	}
+	return extra
+}
+
+// imageExec reads the entrypoint and command of the image of a generic snapshot service: the lease starts the service
+// itself, after its data directory is filled, so it has to know them.
+func (a *App) imageExec(s Svc) (Svc, error) {
+	if s.Kind != "generic" || s.Snapshot == "" {
+		return s, nil
+	}
+	out, err := a.D.Run(30*time.Second, "image", "inspect", "--format", "{{json .Config.Entrypoint}}\n{{json .Config.Cmd}}", s.Image)
+	if err != nil {
+		return s, wrapErr(err, "service %s", s.Name)
+	}
+	lines := strings.SplitN(out, "\n", 2)
+	if len(lines) != 2 || json.Unmarshal([]byte(lines[0]), &s.entry) != nil || json.Unmarshal([]byte(lines[1]), &s.cmd) != nil {
+		return s, fmt.Errorf("service %s: cannot read the entrypoint and command of %s: %q", s.Name, s.Image, out)
+	}
+	if len(s.entry)+len(s.cmd) == 0 && len(s.Command) == 0 {
+		return s, fmt.Errorf("service %s: the image has no entrypoint or command; set command", s.Name)
+	}
+	return s, nil
+}
+
 // Up creates a lease: golden images, admission, containers, readiness, env.
 func (a *App) Up(o UpOpts) (*Result, error) {
 	p := o.Profile
@@ -570,23 +745,11 @@ func (a *App) Up(o UpOpts) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	owners := map[string]string{}
-	for _, s := range p.snapshotSvcs() {
-		owner, err := a.D.Run(30*time.Second, "image", "inspect", "--format", `{{index .Config.Labels "agentbed.uid"}}`, golden[s.Name])
-		if err != nil || !ownerRe.MatchString(owner) {
-			return nil, fmt.Errorf("golden image %s has no %s uid label (%q): remove it with docker rmi and retry", golden[s.Name], s.osUser(), owner)
-		}
-		owners[s.Name] = owner
+	owners, err := a.goldenOwners(p, golden)
+	if err != nil {
+		return nil, err
 	}
-	extra := map[string][]string{} // tmpfs for the VOLUME paths of each service's image
-	for _, s := range p.Svcs {
-		covered := append([]string{}, s.Tmpfs...)
-		img := s.Image
-		if s.snapshot() {
-			covered, img = append(covered, s.dataDir()), golden[s.Name]
-		}
-		extra[s.Name] = a.volumeTmpfs(img, covered)
-	}
+	extra := a.volumeSets(p, golden)
 	lk, err := LockFile(a.State+"/admit.lock", 2*time.Minute, a.Stop)
 	if err != nil {
 		return nil, err
@@ -648,6 +811,9 @@ func (a *App) Up(o UpOpts) (*Result, error) {
 		if err != nil {
 			return nil, err
 		}
+		if r, err = a.imageExec(r); err != nil {
+			return nil, err
+		}
 		svcs[i] = r
 	}
 	p.Svcs = svcs
@@ -699,6 +865,8 @@ func runArgs(s Svc, name, golden, owner string, labels, volumes []string) []stri
 	for _, cp := range s.cports() {
 		if s.picked[cp.Name] {
 			run = append(run, "-p", fmt.Sprintf("127.0.0.1:%d:%d", cp.Port, cp.Port))
+		} else if h, ok := s.pin[cp.Port]; ok {
+			run = append(run, "-p", fmt.Sprintf("127.0.0.1:%d:%d", h, cp.Port))
 		} else {
 			run = append(run, "-p", "127.0.0.1::"+strconv.Itoa(cp.Port))
 		}
@@ -708,31 +876,47 @@ func runArgs(s Svc, name, golden, owner string, labels, volumes []string) []stri
 	}
 	if s.snapshot() {
 		ids := strings.Split(owner, ":")
-		run = append(run, "--user", s.osUser(), "--entrypoint", "sh",
+		user := s.osUser()
+		quote := func(argv []string) string {
+			q := make([]string, len(argv))
+			for i, x := range argv {
+				q[i] = shq(x)
+			}
+			return strings.Join(q, " ")
+		}
+		var server string
+		switch s.Kind {
+		case "generic":
+			// the image's own entrypoint and command, run as the owner of the data directory: the image's entrypoint
+			// is the one that would drop privileges from root, and the container does not start as root here
+			user = owner
+			argv := append([]string{}, s.entry...)
+			if len(s.Command) > 0 {
+				argv = append(argv, s.selfArgs(s.Command)...)
+			} else {
+				argv = append(argv, s.cmd...)
+			}
+			server = quote(argv)
+		case "mysql":
+			server = "mysqld --datadir=" + s.dataDir() + " " + quote(s.Args)
+		default:
+			server = "postgres -D " + s.dataDir() + " " + quote(s.Args)
+		}
+		run = append(run, "--user", user, "--entrypoint", "sh",
 			"--tmpfs", s.dataDir()+":rw,uid="+ids[0]+",gid="+ids[1]+",mode=700,size="+tmpfsSize(s.Memory))
-		quoted := make([]string, len(s.Args))
-		for i, x := range s.Args {
-			quoted[i] = shq(x)
+		if s.Kind == "generic" {
+			for _, t := range s.Tmpfs {
+				run = append(run, "--tmpfs", t)
+			}
+			run = append(run, s.envArgs()...)
 		}
-		server := "postgres -D " + s.dataDir()
-		if s.Kind == "mysql" {
-			server = "mysqld --datadir=" + s.dataDir()
-		}
-		script := "cp -a /golden/. " + s.dataDir() + "/ && exec " + server + " " + strings.Join(quoted, " ")
+		script := "cp -a /golden/. " + s.dataDir() + "/ && exec " + server
 		return append(run, golden, "-c", script)
 	}
 	for _, t := range s.Tmpfs {
 		run = append(run, "--tmpfs", t)
 	}
-	keys := make([]string, 0, len(s.Env))
-	for k := range s.Env {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		v, _ := s.selfValue(s.Env[k])
-		run = append(run, "-e", k+"="+v)
-	}
+	run = append(run, s.envArgs()...)
 	return append(append(run, s.Image), s.selfArgs(s.Command)...)
 }
 

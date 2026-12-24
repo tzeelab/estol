@@ -11,7 +11,7 @@ A profile is a JSON file. `estol` looks for `.estol.json` (else `.agentbed.json`
 |---|---|---|---|
 | `name` | string: lowercase letters and digits, single `_` or `-` between them, at most 40 | none | yes |
 | `services` | object: service name to service (below). Names: a lowercase letter, then up to 11 lowercase letters or digits. At most 8 services | Postgres `pg` and Redis `redis` | no |
-| `migrate` | list of commands, each a list of strings (no shell) | none | no; needs `key_paths` and a Postgres or MySQL service |
+| `migrate` | list of commands, each a list of strings (no shell) | none | no; needs `key_paths` and a service with a golden image: Postgres, MySQL, or a generic service with `snapshot` |
 | `key_paths` | list of files or directories inside the repo (relative, no `..`) | none | yes if `migrate` is set |
 | `env` | object: variable name to a value with `{placeholders}` | none | no |
 | `ports` | integer 0 to 8: free host ports kept for your own servers (`{port0}` ...) | 0 | no |
@@ -38,7 +38,8 @@ A field that does not apply to the kind is an error.
 | `tmpfs` | generic | list of absolute paths kept in memory (paths the image declares as `VOLUME` always are) |
 | `ready_port` | generic | name from `ports`. Default: the only or lowest port. Needed with several ports unless `ready_cmd` is set |
 | `ready_cmd` | generic | command run in the container; ready when it exits 0 |
-| `ready_timeout` | generic | seconds, 1 to 600. Default 60 |
+| `ready_timeout` | generic | seconds, 1 to 600. Default 60. Also the time a golden build waits for a service with `snapshot` |
+| `snapshot` | generic | absolute path of the data directory in the image. The service gets a golden image of that directory, built once with `migrate` against it, and each lease starts with a copy of it on a tmpfs. Not with a port `0`; a path that is not clean (a trailing `/`, `.` or `..`), `/`, or one that a `tmpfs` entry lies in is an error. See [services.md](services.md#generic-services-with-a-snapshot) |
 
 Redis takes only `image` and `memory` (it starts with no persistence and `/data` on tmpfs). For MySQL a user other than `root` is created with all rights on `database` and `databases`; the `root` password is the profile's `password` (default `root`). Defaults of `args`: Postgres `fsync=off`, `synchronous_commit=off`, `full_page_writes=off`, `max_connections=200`, `max_wal_size=256MB`, `shared_buffers=32MB`, `listen_addresses=*`; MySQL no binary log, no performance schema, a 32 MiB buffer pool, doublewrite off, `innodb_flush_log_at_trx_commit=0`, 200 connections.
 
@@ -65,3 +66,4 @@ Without `services`, the fields listed in the table (`pg_*`, `databases`, `init_s
 - `migrations.json`: a template for a service whose schema comes from migration files in a `migrations/` directory, applied on the host by the [`migrate`](https://github.com/golang-migrate/migrate) CLI (which must be installed). `estol check` accepts it; the migrate step itself was not run here.
 - `generic-stack.json`: MySQL, Redis and memcached; it needs only the `mysql:8.4`, `redis:7-alpine` and `memcached:alpine` images. A Docker test runs MySQL, Postgres and a generic memcached service together; the file itself was not run as it is.
 - `kafka.json`: one Kafka 3.9 node as a generic service on a port estol picks. It starts empty. A Kafka lease like this one came up in 3.26 s median [2.13..3.27] (n=3) on the tested setup.
+- `mongo-snapshot.json`: MongoDB 7 with a `snapshot` of `/data/db`, loaded by a `migrate` command that runs `mongosh` in a throwaway `mongo:7` container on the docker host's network from `fixtures/seed.js` (a file you write: it is in `key_paths`, so a change to it builds a new golden image). The numbers of a profile of this shape are in [services.md](services.md#generic-services-with-a-snapshot). It needs `docker` on the host that estol uses, and that command assumes it talks to the same daemon as estol.
