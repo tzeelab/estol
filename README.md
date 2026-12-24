@@ -200,6 +200,21 @@ What stays is the start of the service itself: under a second for MongoDB, 6 to 
 
 <sub>Medians on one machine, with data made up for the test. The image is built once, in 7 to 41 s. Elasticsearch was loaded by one client. The 10.32 s was measured a day before the 1.16 s. Method: <a href="docs/services.md#loading-in-every-run-against-a-snapshot-2026-12-24-v020">docs/services.md</a>.</sub>
 
+### Chasing a race condition?
+
+Many races can be tried only once per database: when two customers have used the last coupon, it is gone. In a lease every try starts from the same data, so you can repeat it, several at a time. This is [`examples/race/`](examples/race):
+
+```console
+$ seq 40 | xargs -P 8 -I{} estol run --wait 2m -- ./try.sh 2>/dev/null | sort | uniq -c
+  36 one coupon, 2 redemptions
+```
+
+Over three rounds of `bench/race.sh` with this deliberately easy race, it showed in 238 of 240 tries without the lock and in 0 of 240 with it. Forty tries took 8.0 s with eight at once, 24.3 s one after another.
+
+The profile can also make life harder for your code, for example with few connections, a short lock timeout or little memory (`args` and `memory` in [docs/profile.md](docs/profile.md)).
+
+**Don't use a lease to measure throughput.** Its data is in memory, `fsync` is off, and leases share the CPU. The same pgbench test gave 31,990 transactions per second in one lease, 16,605 in a plain container, and 6,047 to 6,906 in each of four leases at once. [Details](docs/benchmarks.md#repeating-a-race-and-why-a-lease-is-not-a-load-test).
+
 ## Tell your agents
 
 Paste this into the `CLAUDE.md` or `AGENTS.md` of your repository:

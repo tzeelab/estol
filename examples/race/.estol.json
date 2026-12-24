@@ -1,0 +1,8 @@
+{
+  "name": "race",
+  "services": {
+    "db": {"kind": "postgres", "database": "shop", "init_sql_files": ["schema.sql"]}
+  },
+  "key_paths": ["schema.sql"],
+  "env": {"DATABASE_URL": "{db_dsn}"}
+}

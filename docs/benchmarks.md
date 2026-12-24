@@ -14,6 +14,7 @@ Every number below was produced by a script. The table says which one, and wheth
 | The docker VM stopped and started | `bench/restart.sh` | script yes, the private service profile no |
 | Cost of a fresh container, no estol | `bench/fresh_baseline.sh` | yes (stock images only) |
 | Cost per kind of service, Kafka | `bench/services_bench.sh` (Kafka needs `EXT=1`) | yes (needs the images and `examples/kafka.json`) |
+| Repeating a race, pgbench in a lease | `bench/race.sh`, `bench/tps.sh` | yes (needs `postgres:16-alpine` and `examples/race`) |
 
 `scale.sh` and `lease_bench.sh` were edited after the runs below: the wording of their summary lines changed, not what they measure. Intervals are timed with `perl` `Time::HiRes`, because the start-up of python (0.115 s on the test machine) would sit inside every interval.
 
@@ -205,6 +206,44 @@ Source: `bench/restart.sh`, run once (n=1) on 2026-12-21 against a dedicated col
 - `gc`, after waiting out its two-minute guard, removed the 4 dead leases and pruned 0 golden images.
 - The `run` that was in progress kept its command's exit code (5) and printed `LEASE ... LOST during the run`. The code prints that line only when the command's exit code is not 0.
 - End state: 0 leases, 0 estol containers, 0 containers of any kind, 0 volumes in the daemon.
+
+## Repeating a race, and why a lease is not a load test
+
+Both parts were measured on 2026-12-24 on the dedicated VM (4 CPUs, 6 GiB) with estol v0.2.0 and `postgres:16-alpine`, on a machine that was doing other work (load average about 6).
+
+### A race, tried 480 times
+
+Source: `bench/race.sh`. The example is [`examples/race`](../examples/race): a coupon with one use left, and a transaction that reads `uses_left`, decides, and then writes. `redeem.sql` lacks the lock, `redeem_fixed.sql` has `SELECT ... FOR UPDATE`. One try is a new lease in which pgbench lets two customers redeem the coupon at the same moment. It fails when both get it. 40 tries per cell, 3 rounds.
+
+| round | without the lock, 1 at a time | without the lock, 8 at once | with the lock, 1 at a time | with the lock, 8 at once |
+|---|---|---|---|---|
+| 1 | 40 of 40 raced, 26.1 s | 40 of 40 raced, 8.3 s | 0 of 40 raced, 23.9 s | 0 of 40 raced, 7.8 s |
+| 2 | 40 of 40 raced, 24.3 s | 40 of 40 raced, 8.0 s | 0 of 40 raced, 23.8 s | 0 of 40 raced, 8.1 s |
+| 3 | 40 of 40 raced, 23.1 s | 38 of 40 raced, 7.5 s | 0 of 40 raced, 21.8 s | 0 of 40 raced, 7.1 s |
+
+Without the lock the race showed in 238 of 240 tries, with it in 0 of 240. The median for 40 tries without the lock is 24.3 s one after another and 8.0 s with eight at once. An earlier run of the loop in the README showed it in 36 of 40.
+
+What this does and does not say:
+
+- Every try needs the coupon unused, so on one shared database the test can only be tried once before someone resets the data. A new lease per try is what makes the repetition possible, and separate databases are what makes it possible in parallel.
+- This race is easy to hit: pgbench connects both customers first and starts them together, and the gap between the read and the write is a round trip. A race in an application will show less often.
+- estol does not look for races and does not control the timing. It gives each try the same start. 0 of 240 shows that this lock closes this race under this test, not that the code has none.
+
+### Hard conditions
+
+`args` and `memory` in the profile set them per lease. Checked by hand with `max_connections=8`, `lock_timeout=50ms`, `statement_timeout=500ms`, `fsync=on` and 256 MiB of memory: 20 clients got `FATAL: sorry, too many clients already`, and a second `SELECT ... FOR UPDATE` got `canceling statement due to lock timeout`. `args` replaces all of estol's defaults, not only the ones you name. estol has no setting for a CPU limit, a slow disk or a slow network.
+
+### pgbench: throughput in a lease
+
+Source: `bench/tps.sh`. pgbench's own test at scale 10, 8 clients, 10 s, run inside the container.
+
+| | transactions per second |
+|---|---|
+| one lease (n=3) | 31,838, 31,990, 32,901 |
+| four leases at once, each of them (3 rounds) | 6,047 to 6,906 |
+| a plain `postgres:16-alpine` container with its default settings (n=3) | 16,417, 16,605, 17,728 |
+
+A lease alone is about twice as fast as the plain container, because its data directory is in memory and `fsync` and `synchronous_commit` are off. With four leases at once each gets about a fifth of that, because they share four CPUs. So a throughput or latency figure from a lease says little about a production server, in either direction. Use a lease to see what breaks under load. To measure how much a system can serve, use hardware and settings like the real ones, with nothing else running.
 
 ## Limits of these measurements
 
