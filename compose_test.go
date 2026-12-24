@@ -260,9 +260,12 @@ func TestStartingLeaseIsNotReaped(t *testing.T) {
 }
 
 func TestReachesDocker(t *testing.T) {
-	link := filepath.Join(t.TempDir(), "s")
-	os.Symlink("/var/run/docker.sock", link)
-	for p, want := range map[string]bool{"/var/run/docker.sock": true, "/home/me/.colima/x/docker.sock": true, "/": true, "/var/run": true, "/run/": true, "/srv/conf": false, "/var/running": false} {
+	d := t.TempDir()
+	link := filepath.Join(d, "s")
+	if err := os.Symlink(write(t, d, "docker.sock", ""), link); err != nil {
+		t.Fatal(err)
+	}
+	for p, want := range map[string]bool{link: true, "/private/var/run": true, "/var/run/docker.sock": true, "/home/me/.colima/x/docker.sock": true, "/": true, "/var/run": true, "/run/": true, "/srv/conf": false, "/var/running": false} {
 		if reachesDocker(p) != want {
 			t.Errorf("%s: want %v", p, want)
 		}

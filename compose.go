@@ -450,7 +450,7 @@ func reachesDocker(path string) bool {
 		if filepath.Base(p) == "docker.sock" {
 			return true
 		}
-		for _, sock := range []string{"/var/run/docker.sock", "/run/docker.sock"} {
+		for _, sock := range []string{"/var/run/docker.sock", "/run/docker.sock", "/private/var/run/docker.sock"} { // the last: macOS
 			if strings.HasPrefix(sock, strings.TrimSuffix(p, "/")+"/") {
 				return true
 			}
