@@ -2,7 +2,7 @@
 
 If your tests already have a compose file, a profile can point at it instead of describing the services again. Each `estol run` gets its own copy of the stack: own containers, network, volumes and host ports. The compose file stays the only definition, and `docker compose up` keeps working with it in CI or by hand.
 
-It needs the docker compose plugin. Only one combination was tried: compose 5.8.1 with Docker Engine 29.10.1 on Linux. There are no golden images for these services yet: every lease starts them from nothing. Why it works this way is in [compose-design.md](compose-design.md).
+It needs the docker compose plugin. Two combinations with recorded versions were tried: (1) compose 5.8.1 with Docker Engine 29.10.1 on Linux, by hand, on a stack of three MySQL 8.0 databases, Redis, a seed job, ElasticMQ and RustFS; (2) compose plugin 5.4.0 with Docker Engine 29.5.2 in a colima VM on macOS, with the compose tests of the Docker suite. Those tests also pass on an Ubuntu runner of GitHub Actions, whose versions were not recorded. There are no golden images for these services yet: every lease starts them from nothing. Why it works this way is in [compose-design.md](compose-design.md).
 
 ## A profile
 
@@ -103,4 +103,4 @@ A script that runs `docker compose exec db ...` finds the containers of its leas
 - **Start-up time.** Every lease initialises its databases. If yours take long, the `services` form with [golden images](services.md#golden-images) is faster.
 - **Networks.** Each lease needs a docker network, and docker's default address pools have room for about 30. estol's own cap of 12 leases fits. With `ESTOL_MAX` above about 25 you may run out.
 - **Older binaries.** An older estol on the same daemon can remove a compose lease whose services take more than two minutes to start, and leaves its network and volumes. The next `up` or `gc` of a current one removes those.
-- **Tested** through compose: Postgres 16, MySQL 8.0, Redis, ElasticMQ and RustFS. **Not tested:** Elasticsearch, Kafka, macOS, other compose versions.
+- **Tested** through compose: Postgres 16, MySQL 8.0, Redis, ElasticMQ and RustFS. **Not tested:** Elasticsearch, Kafka, compose versions other than 5.4.0 and 5.8.1 (the Ubuntu runner's were not recorded), a real project's compose file.

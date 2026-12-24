@@ -165,7 +165,7 @@ Tests for step 1: two leases of a file with fixed ports, `container_name`, a nam
 - **No memory limit in the file: error or default?** Built as an error. A default such as 512m would start Elasticsearch and then kill it; no limit at all would make admission meaningless. The cost is one number per service.
 - **Writable bind mounts: read-only or refused?** Built as read-only with a log line, because most files mount configuration without `:ro` and never write to it.
 - **Jobs that only seed snapshot services** run again in every lease and have to be idempotent. Running them once during the golden build would be faster. Left out until someone needs it.
-- **Oldest supported versions.** Only one version was tried. `start_interval` needs Docker Engine 25; on older ones estol leaves the healthcheck alone (not tried).
+- **Oldest supported versions.** Only Docker Engine 29.5.2 and 29.10.1 (compose 5.4.0 and 5.8.1) were tried with recorded versions; the versions on the Ubuntu runner were not recorded, so whether anything older ran there is unknown. `start_interval` needs Docker Engine 25; on older ones estol leaves the healthcheck alone (not tried).
 
 ## What was checked
 
@@ -180,4 +180,6 @@ Linux container, 4 CPUs, 16 GiB, docker 29.10.1, compose 5.8.1, images `mysql:8.
 | the build of those three images after `migrate` (stop, copy, commit) | 15.2 s |
 | ElasticMQ with `SQS_PORT` | the queue URL carried the lease's port |
 
-Not checked: Elasticsearch, Kafka and Postgres through compose, macOS and colima, older compose versions, a real project's compose file. The last one is still open: step 1 was tried on a stack of the same shape (three MySQL 8.0, Redis, a job, ElasticMQ, RustFS), not on a real project.
+Not checked: Elasticsearch and Kafka through compose, older compose versions, a real project's compose file. The last one is still open: step 1 was tried on a stack of the same shape (three MySQL 8.0, Redis, a job, ElasticMQ, RustFS), not on a real project.
+
+These were throwaway checks on Linux. Also on 2026-12-24, the compose tests of the Docker suite (`go test -tags docker`) passed on macOS with a colima VM (Docker Engine 29.5.2, compose plugin 5.4.0) and in the `docker` workflow on an Ubuntu runner; they include Postgres 16 (`TestDockerComposeExample`).

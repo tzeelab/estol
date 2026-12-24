@@ -226,7 +226,7 @@ More in [docs/usage.md](docs/usage.md#security). To report a vulnerability, see 
 | Platform | State |
 |---|---|
 | macOS on Apple Silicon with colima | Developed and measured here |
-| Linux with native Docker | Docker tests passed once in CI, and run nightly |
+| Linux with native Docker | Docker tests passed in CI (five of the six runs started by hand; the first failed a timing test, fixed since); a nightly run is set up |
 | Docker Desktop, OrbStack, Intel Macs, rootless Docker, WSL2 | Untested |
 | Windows | Not supported |
 
