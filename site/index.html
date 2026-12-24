@@ -52,6 +52,7 @@ body{margin:0;background:var(--paper);color:var(--ink);font:400 17px/1.55 var(--
 a{color:inherit;text-decoration-color:var(--accent);text-decoration-thickness:2px;text-underline-offset:3px}
 a:hover{text-decoration-color:currentColor}
 :focus-visible{outline:2px solid var(--accent);outline-offset:3px;border-radius:3px}
+::selection{background:var(--accent);color:#0A1622}
 .skip{position:absolute;left:-999px;top:8px;background:var(--ink);color:var(--paper);padding:8px 14px;border-radius:6px;z-index:100}
 .skip:focus{left:8px}
 .wrap{width:min(var(--max),100% - 48px);margin-inline:auto}
@@ -72,19 +73,26 @@ section{padding:clamp(64px,8.5vw,112px) 0;scroll-margin-top:56px}
 header.top{position:sticky;top:0;z-index:50;border-bottom:1px solid var(--rule-2)}
 .bar{display:flex;align-items:center;gap:18px;height:62px}
 .logo{height:36px;width:auto;display:block}
-nav{margin-left:auto;display:flex;gap:24px;font-size:.95rem;font-weight:500}
-nav a{text-decoration:none;color:var(--ink-2);white-space:nowrap}
+nav{margin-left:auto;display:flex;gap:22px;font-size:.95rem;font-weight:500}
+nav a{display:flex;align-items:center;min-height:44px;text-decoration:none;color:var(--ink-2);white-space:nowrap}
 nav a:hover{color:var(--ink)}
 .btn{display:inline-flex;align-items:center;justify-content:center;gap:.55em;font:650 .97rem/1 var(--sans);padding:0 1.15em;height:44px;border-radius:8px;border:1.5px solid var(--rule);background:transparent;color:var(--ink);text-decoration:none;cursor:pointer;white-space:nowrap}
 .btn:hover{border-color:var(--ink)}
 .btn.solid{background:var(--accent);border-color:var(--accent);color:#0A1622}
 .btn.solid:hover{background:var(--ink);border-color:var(--ink);color:var(--paper)}
 .btn svg{width:18px;height:18px;fill:currentColor;flex:none}
-.bar .btn{height:38px;font-size:.92rem;padding:0 .95em}
-.bar .icon{width:38px;padding:0}
+.bar .btn{height:44px;font-size:.92rem;padding:0 .95em}
+.bar .icon{width:44px;padding:0}
+.bar .menu{display:none}
 .bar .icon svg{fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round}
-@media (max-width:980px){nav{display:none}.bar{gap:10px}.bar .gh{margin-left:auto}}
-@media (max-width:420px){.bar .gh span{display:none}}
+@media (max-width:1060px){
+  .bar{gap:10px}.bar .gh{margin-left:auto}.bar .menu{display:inline-flex}
+  nav{display:none;position:absolute;left:0;right:0;top:100%;flex-direction:column;gap:0;margin:0;padding:8px 24px 16px;background:var(--paper);border-bottom:1px solid var(--rule);max-height:calc(100vh - 62px);overflow-y:auto}
+  nav.open{display:flex}
+  nav a{font-size:1.08rem;min-height:50px;border-top:1px solid var(--rule-2);color:var(--ink)}
+  nav a:first-child{border-top:0}
+}
+@media (max-width:480px){.bar .gh span{display:none}.bar .gh{width:44px;padding:0}}
 
 /* ---- hero ---- */
 .hero{padding:clamp(40px,5vw,68px) 0 clamp(48px,6vw,80px);overflow:clip;position:relative}
@@ -93,9 +101,6 @@ nav a:hover{color:var(--ink)}
 .hero h1{max-width:9.6em}
 .afloat{position:relative}
 .afloat::before{content:"";position:absolute;z-index:-1;left:50%;width:100vw;margin-left:-50vw;top:118px;bottom:-200px;background:#0F2C43}
-.kick{display:inline-flex;align-items:center;gap:10px;margin-bottom:22px;font-weight:500;font-size:.95rem;color:var(--ink-2);text-decoration:none}
-.kick b{font:600 .7rem/1 var(--mono);background:var(--card);border:1px solid var(--rule);color:var(--ink);padding:6px 8px;border-radius:5px}
-.kick:hover{color:var(--ink)}
 .hero .lede{margin:22px 0 26px;max-width:54ch;color:#C3CCD6}
 .get{display:flex;flex-wrap:wrap;gap:12px;align-items:stretch}
 .install{display:flex;align-items:stretch;background:var(--card);border:1.5px solid var(--rule);border-radius:8px;overflow:hidden;min-width:0;max-width:100%}
@@ -106,25 +111,26 @@ nav a:hover{color:var(--ink)}
 .get .btn{height:50px}
 .needs{margin:16px 0 0;font-size:.92rem;color:var(--ink-2)}
 .art{position:absolute;z-index:-1;left:calc(50% - 1200px);bottom:calc(100% - 119px);max-width:none;pointer-events:none}
-.bob{animation:bob 5s ease-in-out infinite alternate;transform-box:fill-box;transform-origin:50% 80%}
+.bob{animation:bob 5s ease-in-out infinite alternate;animation-play-state:paused;transform-box:fill-box;transform-origin:50% 80%}
 .bob.b2{animation-duration:6.2s;animation-delay:-2s}.bob.b3{animation-duration:4.4s;animation-delay:-1s}.bob.b4{animation-duration:5.6s;animation-delay:-3s}
+.sailing .bob{animation-play-state:running}
 @keyframes bob{from{transform:translateY(-3px) rotate(-3.5deg)}to{transform:translateY(4px) rotate(3deg)}}
 @media (max-width:1140px){.hero-copy{padding-bottom:150px}.art{width:1680px;height:294px;left:calc(50% - 840px);bottom:calc(100% - 84px)}.afloat::before{top:83px}}
 @media (max-width:760px){.hero-copy{padding-bottom:176px}.art{left:calc(50% - 960px)}}
 @media (max-width:480px){.art{left:calc(50% - 1072px)}}
-@media (max-width:560px){.install{width:100%}.install code{flex:1;white-space:normal;overflow-wrap:anywhere;line-height:1.5;padding:11px 14px;font-size:.66rem}.get .btn{width:100%}}
+@media (max-width:560px){.install{width:100%}.install code{flex:1;white-space:normal;overflow-wrap:anywhere;line-height:1.5;padding:11px 12px;font-size:.75rem}.get .btn{width:100%}}
 
 
 /* the race */
 .race{background:var(--paper-2);border:1px solid var(--rule);border-radius:14px;overflow:hidden;position:relative}
 .race-h{display:flex;justify-content:space-between;align-items:center;gap:16px;padding:14px 14px 14px 22px;border-bottom:1px solid var(--rule)}
 .race-h h2{font-size:1.18rem;letter-spacing:-.012em;line-height:1.25;margin:0;font-weight:700}
-.race-h .btn{height:36px;font-size:.9rem;padding:0 .9em}
+.race-h .btn{height:44px;font-size:.92rem;padding:0 .95em;min-width:104px}
 .race-h svg{fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;width:15px;height:15px}
 .courses{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}
 .course{padding:20px 22px 22px;border-right:1px solid var(--rule);display:flex;flex-direction:column;min-width:0}
 .course:last-child{border-right:0}
-.course.us{background:var(--tint);box-shadow:inset 0 3px 0 var(--accent)}
+.course.us{background:var(--tint)}
 .course h3{font-size:1.06rem}
 .course h3+p{margin:2px 0 14px;font-size:.92rem;color:var(--ink-2)}
 .sea{position:relative;height:190px;--lane:38px;margin-bottom:16px}
@@ -156,7 +162,7 @@ nav a:hover{color:var(--ink)}
 .svc li{display:grid;grid-template-columns:28px auto;gap:0 11px;align-items:center}
 .svc svg{width:28px;height:28px;fill:var(--ink);grid-row:1/3}
 .svc b{font-weight:650;font-size:1rem;line-height:1.2;white-space:nowrap}
-.svc span{font:500 .72rem/1.4 var(--mono);color:var(--ink-2);white-space:nowrap}
+.svc span{font:500 .76rem/1.4 var(--mono);color:var(--ink-2);white-space:nowrap}
 .svc .g span{color:var(--accent-text)}
 .svc .small{margin:20px 0 0;font-size:.84rem}
 @media (max-width:1060px){.svc ul{grid-template-columns:repeat(4,minmax(0,1fr));justify-content:stretch}}
@@ -169,12 +175,6 @@ nav a:hover{color:var(--ink)}
 .clash li{padding:16px 0;border-bottom:1px solid var(--rule);display:grid;grid-template-columns:136px minmax(0,1fr);gap:4px 20px;font-size:.98rem;color:var(--ink-2)}
 .clash b{color:var(--ink);font-weight:700}
 @media (max-width:480px){.clash li{grid-template-columns:minmax(0,1fr)}}
-.stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:clamp(24px,4vw,56px);margin-top:clamp(44px,6vw,72px)}
-@media (max-width:760px){.stats{grid-template-columns:minmax(0,1fr);gap:30px}}
-.stats b{display:block;font-size:clamp(3rem,6.4vw,5.1rem);line-height:.92;letter-spacing:-.02em;font-weight:800;margin-bottom:14px;white-space:nowrap}
-.stats b{color:var(--accent-text)}
-.stats p{margin:0;font-size:1rem;line-height:1.45;color:var(--ink-2);max-width:34ch}
-
 /* ---- how ---- */
 .flow{list-style:none;margin:46px 0 0;padding:0;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:84px}
 .flow li{position:relative;min-width:0}
@@ -184,15 +184,14 @@ nav a:hover{color:var(--ink)}
 .box.gold b{font-size:1.02rem}
 .box.gold span{font-size:.9rem;color:var(--ink-2)}
 .files{display:grid;gap:8px}
-.files span{font:500 .74rem/1 var(--mono);padding:10px 12px;border:1px solid var(--rule);border-radius:6px;background:var(--paper)}
+.files span{font:500 .76rem/1 var(--mono);padding:10px 12px;border:1px solid var(--rule);border-radius:6px;background:var(--paper)}
 .leases{display:grid;gap:0;padding-block:10px;justify-content:stretch}
 .leases div{display:grid;grid-template-columns:50px minmax(0,1fr) auto;gap:12px;align-items:center;height:42px;border-bottom:1px solid var(--rule-2);font-size:.95rem;font-weight:600}
 .leases div:last-child{border-bottom:0}
 .leases svg{width:48px;height:21px;color:var(--ink);--sail:var(--accent)}
 .leases span{font-weight:400;font-size:.84rem;color:var(--ink-2)}
 .wire{position:absolute;left:100%;top:0;width:84px;height:236px;overflow:visible}
-.wire path{fill:none;stroke:var(--accent);stroke-width:2;vector-effect:non-scaling-stroke;stroke-dasharray:5 5;animation:flow 1s linear infinite}
-@keyframes flow{to{stroke-dashoffset:-10}}
+.wire path{fill:none;stroke:var(--accent);stroke-width:2;vector-effect:non-scaling-stroke;stroke-dasharray:5 5}
 .flow h3{margin-bottom:6px}
 .flow p{margin:0;font-size:.98rem;color:var(--ink-2)}
 @media (max-width:920px){.flow{grid-template-columns:minmax(0,1fr);gap:34px;max-width:520px}.wire{display:none}.box{height:auto;min-height:150px}}
@@ -200,21 +199,34 @@ nav a:hover{color:var(--ink)}
 @media (max-width:920px){.terms{grid-template-columns:minmax(0,1fr)}}
 .term{border:1px solid var(--rule);border-radius:var(--r);overflow:hidden;display:flex;flex-direction:column;min-width:0}
 .term-h{display:flex;justify-content:space-between;align-items:center;gap:12px;min-height:46px;padding:0 8px 0 18px;border-bottom:1px solid var(--rule);font-size:.9rem;font-weight:600;color:var(--ink-2)}
-.term-h .copy{height:32px;border-radius:6px;font-size:.84rem;padding:0 12px;min-width:70px}
-.term pre{margin:0;padding:18px;white-space:pre-wrap;overflow-wrap:anywhere;font:400 .74rem/1.75 var(--mono);tab-size:2;flex:1}
+.term-h .copy{height:36px;border-radius:6px;font-size:.88rem;padding:0 14px;min-width:76px}
+.term pre{margin:0;padding:18px;white-space:pre-wrap;overflow-wrap:anywhere;font:400 .76rem/1.75 var(--mono);tab-size:2;flex:1}
 .term .k{color:#A9C1DA}.term .s{color:#F0CF8E}.term .p{color:var(--accent)}.term .o{color:var(--ink-2)}
 .own{gap:clamp(28px,4vw,52px);align-items:center;margin-top:44px}
-@media (min-width:921px){.own{grid-template-columns:minmax(0,1.24fr) minmax(0,1fr)}.own pre{font-size:.67rem}#data .own{grid-template-columns:minmax(0,1.1fr) minmax(0,1fr)}#data .clash li{grid-template-columns:124px minmax(0,1fr)}.own .clash li{grid-template-columns:112px minmax(0,1fr)}}
+@media (min-width:921px){.own{grid-template-columns:minmax(0,1.24fr) minmax(0,1fr)}.own pre{font-size:.75rem}#compose .own{grid-template-columns:minmax(0,1.42fr) minmax(0,1fr)}#races .own{align-items:start}#data .own{grid-template-columns:minmax(0,1.1fr) minmax(0,1fr)}#data .clash li{grid-template-columns:124px minmax(0,1fr)}.own .clash li{grid-template-columns:112px minmax(0,1fr)}}
 .cap{font-size:.88rem;line-height:1.5;color:var(--ink-2);margin:16px 0 0;max-width:92ch}
 
+/* ---- races ---- */
+.stack{display:grid;gap:20px;min-width:0}
+p code,dd code,.clash code{white-space:nowrap}
+.tries{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:clamp(28px,5vw,68px);margin-top:44px}
+.tries figure{margin:0;min-width:0}
+.tries h3{font-size:1.4rem}
+.tries p{margin:4px 0 18px;color:var(--ink-2)}
+.tries p b{color:var(--ink);font-weight:750;white-space:nowrap}
+.tries svg{display:block;width:100%;height:auto;overflow:visible;color:var(--gray);--sail:var(--gray)}
+.tries .up{color:var(--ink);--sail:var(--accent)}
+@media (max-width:700px){.tries{grid-template-columns:minmax(0,1fr)}}
+
 /* ---- features ---- */
-.feats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:1px;background:var(--rule);border:1px solid var(--rule);border-radius:14px;overflow:hidden;margin-top:44px}
-.feats article{background:var(--card);padding:26px 26px 28px}
-.feats svg{width:30px;height:30px;fill:none;stroke:var(--accent);stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;margin-bottom:18px;display:block}
-.feats h3{margin-bottom:8px}
-.feats p{margin:0;font-size:.98rem;color:var(--ink-2)}
-@media (max-width:920px){.feats{grid-template-columns:repeat(2,minmax(0,1fr))}.feats article:last-child:nth-child(odd){grid-column:1/-1}}
-@media (max-width:620px){.feats{grid-template-columns:minmax(0,1fr)}}
+.parts{margin-top:44px;border-top:2px solid var(--ink)}
+.parts section{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,4fr);gap:18px 40px;padding:28px 0 30px;border-bottom:1px solid var(--rule)}
+.parts h3{font-size:1.4rem;line-height:1.15;color:var(--accent-text);max-width:9em}
+.parts dl{margin:0;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:24px 36px}
+.parts dt{font-weight:700;font-size:1.08rem;line-height:1.25;margin-bottom:6px}
+.parts dd{margin:0;font-size:.98rem;line-height:1.5;color:var(--ink-2)}
+@media (max-width:1000px){.parts section{grid-template-columns:minmax(0,1fr)}.parts h3{max-width:none}}
+@media (max-width:760px){.parts dl{grid-template-columns:minmax(0,1fr)}}
 
 /* ---- compare ---- */
 .mx{margin-top:40px;overflow-x:auto;border:1px solid var(--rule);border-radius:14px;background:var(--card)}
@@ -238,7 +250,7 @@ nav a:hover{color:var(--ink)}
 
 /* ---- benchmarks ---- */
 .filters{display:flex;flex-wrap:wrap;gap:8px;margin:36px 0 18px}
-.tab{font:600 .95rem/1 var(--sans);height:42px;padding:0 1em;border-radius:8px;border:1.5px solid var(--rule);background:transparent;color:var(--ink);cursor:pointer}
+.tab{font:600 .95rem/1 var(--sans);height:44px;padding:0 1em;border-radius:8px;border:1.5px solid var(--rule);background:transparent;color:var(--ink);cursor:pointer}
 .tab small{font-weight:400;font-size:.84rem;opacity:.75;margin-left:.55em}
 .tab:hover{border-color:var(--ink)}
 .tab[aria-pressed="true"]{background:var(--ink);color:var(--paper);border-color:var(--ink)}
@@ -247,11 +259,11 @@ nav a:hover{color:var(--ink)}
 @media (max-width:920px){.cards{grid-template-columns:minmax(0,1fr)}}
 .card-h{display:flex;justify-content:space-between;align-items:center;gap:12px}
 .card .sub{font-size:.9rem;color:var(--ink-2);margin:2px 0 16px}
-.tbl-btn{font:600 .84rem/1 var(--sans);background:none;border:1px solid var(--rule);border-radius:6px;height:32px;padding:0 11px;color:var(--ink-2);cursor:pointer}
+.tbl-btn{font:600 .84rem/1 var(--sans);background:none;border:1px solid var(--rule);border-radius:6px;height:36px;padding:0 13px;color:var(--ink-2);cursor:pointer}
 .tbl-btn:hover,.tbl-btn[aria-pressed="true"]{border-color:var(--ink);color:var(--ink)}
 .chart{--lab:142px}.chart.wide{--lab:150px}
 .crow{display:grid;grid-template-columns:var(--lab) minmax(0,1fr);align-items:center;min-height:40px;border-radius:6px;outline-offset:0}
-.crow:hover,.crow:focus-visible{background:var(--rule-2)}
+.crow:hover{background:var(--rule-2)}
 .crow .lab{font-size:.92rem;font-weight:600;line-height:1.15;padding-right:10px}
 .crow.hl .lab{color:var(--accent-text)}
 .crow .lab small{display:block;font-size:.8rem;font-weight:400;color:var(--ink-2);margin-top:2px}
@@ -268,7 +280,7 @@ nav a:hover{color:var(--ink)}
 .bad-txt{position:absolute;left:10px;top:50%;transform:translateY(-50%);font-size:.82rem;font-weight:600;line-height:1.2;background:var(--card);padding:3px 8px;border-radius:4px;border:1px solid var(--rule);max-width:calc(100% - 14px)}
 .axis{display:grid;grid-template-columns:var(--lab) minmax(0,1fr);margin-top:4px}
 .axis div{position:relative;height:18px;margin-right:66px}
-.axis span{position:absolute;transform:translateX(-50%);font:500 .64rem var(--mono);color:var(--ink-2)}
+.axis span{position:absolute;transform:translateX(-50%);font:500 .75rem var(--mono);color:var(--ink-2)}
 .axis span:first-child{transform:none}
 .axis-u{font-size:.8rem;color:var(--ink-2);padding-left:var(--lab)}
 .sep{height:10px}
@@ -320,7 +332,7 @@ table.dt td.n{font-family:var(--mono);font-size:.76rem}
 .ways{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:20px;margin-top:40px}
 @media (max-width:920px){.ways{grid-template-columns:minmax(0,1fr)}}
 .ways h3{margin-bottom:12px}
-.ways pre{margin:0 0 12px;border:1px solid var(--rule);border-radius:8px;padding:13px 14px;font:400 .7rem/1.65 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}
+.ways pre{margin:0 0 12px;border:1px solid var(--rule);border-radius:8px;padding:13px 14px;font:400 .75rem/1.65 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}
 .ways p{font-size:.93rem;color:var(--ink-2);margin:0}
 
 /* ---- faq ---- */
@@ -342,9 +354,11 @@ table.dt td.n{font-family:var(--mono);font-size:.76rem}
 .fleet{display:block;width:100%;height:clamp(200px,24vw,340px);margin-top:clamp(-70px,-4vw,-20px)}
 footer{padding:34px 0 44px;background:#12304A!important}
 .foot{display:flex;flex-wrap:wrap;gap:22px 48px;justify-content:space-between;align-items:center}
-.foot ul{list-style:none;margin:0;padding:0;display:flex;flex-wrap:wrap;gap:8px 26px;font-size:.95rem}
+.foot ul{list-style:none;margin:0;padding:0;display:flex;flex-wrap:wrap;gap:0 26px;font-size:.95rem}
+.foot li a{display:inline-flex;align-items:center;min-height:44px}
 .foot small{flex-basis:100%;color:#B9C6D3;font-size:.82rem;line-height:1.55}
 
+@media (pointer:coarse){.tbl-btn,.term-h .copy{height:44px}}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
 @media print{header.top,.art,.fleet,.copy{display:none}}
 </style>
@@ -371,10 +385,11 @@ footer{padding:34px 0 44px;background:#12304A!important}
 <header class="top night">
   <div class="wrap bar">
     <a href="#top" aria-label="estol, home"><img class="logo" src="brand/estol-horizontal-dark.svg" alt="estol" width="111" height="36"></a>
-    <nav aria-label="Sections"><a href="#how">How it works</a><a href="#compose">Compose</a><a href="#compare">Compare</a><a href="#benchmarks">Benchmarks</a><a href="#agents">For agents</a><a href="#faq">FAQ</a></nav>
+    <nav id="nav" aria-label="Sections"><a href="#how">How it works</a><a href="#compose">Compose</a><a href="#races">Races</a><a href="#compare">Compare</a><a href="#benchmarks">Benchmarks</a><a href="#agents">For agents</a><a href="#faq">FAQ</a></nav>
     <a class="btn gh" href="https://github.com/tzeelab/estol" aria-label="GitHub"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-github"/></svg><span>GitHub</span></a>
     <a class="btn solid" href="#install">Install</a>
-    <button class="btn icon" id="theme" type="button" aria-label="Switch between light and dark"><svg viewBox="0 0 24 24"><path d="M21 13.400A8.500 8.500 0 1 1 10.600 3a6.700 6.700 0 0 0 10.400 10.400Z"/></svg></button>
+    <button class="btn icon" id="theme" type="button" aria-label="Switch between light and dark"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 13.400A8.500 8.500 0 1 1 10.600 3a6.700 6.700 0 0 0 10.400 10.400Z"/></svg></button>
+    <button class="btn icon menu" id="menu" type="button" aria-expanded="false" aria-controls="nav" aria-label="Sections"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
   </div>
 </header>
 
@@ -384,14 +399,13 @@ footer{padding:34px 0 44px;background:#12304A!important}
   <div class="wrap">
     <div class="hero-top">
       <div class="hero-copy">
-        <a class="kick" href="#compose"><b>v0.2.0</b>Now runs the compose file you already have <span aria-hidden="true">→</span></a>
         <h1 id="h1">Every agent gets its own database.</h1>
-        <p class="lede">Run your coding agents side by side without them breaking each other's tests. estol gives every run a private Postgres or MySQL with your schema already loaded, and Redis or any other image beside it. Ready in about half a second, gone when the command ends.</p>
+        <p class="lede">Run your coding agents side by side without them breaking each other's tests. estol gives each run its own Postgres or MySQL with your schema already loaded, and Redis or any other image beside it. It's ready in about half a second and gone when the command finishes.</p>
         <div class="get">
           <div class="install"><code id="inst">go install github.com/tzeelab/estol@latest</code><button class="copy" type="button" data-copy="#inst" aria-label="Copy the install command">Copy</button></div>
           <a class="btn" href="https://github.com/tzeelab/estol"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-github"/></svg>Star on GitHub</a>
         </div>
-        <p class="needs">One Go binary on top of the Docker you already have. No daemon, no account. MIT licence.</p>
+        <p class="needs">It's one Go binary on top of the Docker you already have, with no daemon, no account and an MIT licence. New in v0.2.0, it <a href="#compose">runs the compose file you already have</a>.</p>
       </div>
     </div>
 
@@ -407,13 +421,13 @@ footer{padding:34px 0 44px;background:#12304A!important}
       <path d="M-106 352q48-30 96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0V420H-106Z" fill="#0F2C43"/>
     </svg>
     <div class="race" id="race">
-      <div class="race-h"><h2>Five agents start their tests at the same moment.</h2><button class="btn" id="replay" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12a8 8 0 1 0 2.600-5.900M4 4v5h5"/></svg>Replay</button></div>
+      <div class="race-h"><h2>Five agents start their tests at the same moment.</h2><button class="btn" id="replay" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12a8 8 0 1 0 2.600-5.900M4 4v5h5"/></svg><span>Replay</span></button></div>
       <div class="courses">
         <div class="course bad"><h3>One shared stack</h3><p>Everyone at once</p><div class="sea jam" data-course="jam" aria-hidden="true"></div><div class="fig" data-fig="jam">24 of 25</div><p class="out">runs gave a different result from a serial run.</p></div>
-        <div class="course"><h3>One shared stack, with a lock</h3><p>One agent at a time</p><div class="sea" data-course="queue" aria-hidden="true"></div><div class="fig" data-fig="queue">17.70&nbsp;s</div><p class="out">Correct, because four agents wait while one works.</p></div>
-        <div class="course us"><h3>estol</h3><p>A database each</p><div class="sea" data-course="estol" aria-hidden="true"></div><div class="fig" data-fig="estol">7.59&nbsp;s</div><p class="out">Correct, and nobody waits. 2.3 times sooner than the queue.</p></div>
+        <div class="course"><h3>One shared stack, with a lock</h3><p>One agent at a time</p><div class="sea" data-course="queue" aria-hidden="true"></div><div class="fig" data-fig="queue">17.70&nbsp;s</div><p class="out">Right, because four agents wait while one runs.</p></div>
+        <div class="course us"><h3>estol</h3><p>A database each</p><div class="sea" data-course="estol" aria-hidden="true"></div><div class="fig" data-fig="estol">7.59&nbsp;s</div><p class="out">Right, and nobody has to wait. It finishes 2.3 times sooner than the queue.</p></div>
       </div>
-      <p class="race-f">Replayed at real speed. The finish times are measured medians for five short test groups of one Go service (n=5). The pace inside a lane is drawn, not measured. <a href="#compare" style="white-space:nowrap">All five methods compared</a></p>
+      <p class="race-f">This is replayed at real speed, using measured medians for five short test groups on one Go service (n=5). The pace inside each lane is drawn rather than measured. <a href="#compare" style="white-space:nowrap">All five methods compared</a></p>
     </div>
     </div>
   </div>
@@ -431,7 +445,7 @@ footer{padding:34px 0 44px;background:#12304A!important}
       <li><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-apachekafka"/></svg><b>Kafka 3.9</b><span>3.26&nbsp;s</span></li>
       <li><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-elasticsearch"/></svg><b>Elasticsearch</b><span>6 to 7&nbsp;s</span></li>
     </ul>
-    <p class="small">Postgres and MySQL arrive with your schema already in them. Everything else, including any other Docker image, starts empty unless you give it a <a href="#data">snapshot</a>. Medians, one at a time.</p>
+    <p class="small">Postgres and MySQL come with your schema already in them. Everything else, including any other Docker image, starts empty unless you give it a <a href="#data">snapshot</a>. These are medians, measured one at a time.</p>
   </div>
 </div>
 
@@ -439,19 +453,14 @@ footer{padding:34px 0 44px;background:#12304A!important}
   <div class="wrap">
     <div class="grid">
       <div>
-        <h2 id="w-h">An agent believes its test results.</h2>
-        <p class="lede">When two agents share a database, one can drop the table the other is reading. The second agent sees a failure its change did not cause. Then it starts fixing code that was never broken.</p>
+        <h2 id="w-h">An agent trusts its test results.</h2>
+        <p class="lede">When two agents share a database, one of them can drop a table while the other is still reading it. The second agent gets a failure that has nothing to do with its change, and off it goes, fixing code that was fine.</p>
       </div>
       <ul class="clash">
-        <li><b>Same port</b><span>The compose file fixes the host port, so a second stack cannot start.</span></li>
-        <li><b>Same name</b><span>Container names in a compose file are fixed. Two checkouts want the same ones.</span></li>
-        <li><b>Same tables</b><span>Tests create, drop and truncate databases under their own names, in the middle of someone else's run.</span></li>
+        <li><b>Same port</b><span>The compose file fixes the host port, so a second stack can't start.</span></li>
+        <li><b>Same name</b><span>Container names in a compose file are fixed, so two checkouts end up wanting the same ones.</span></li>
+        <li><b>Same tables</b><span>Tests create, drop and truncate databases under their own names right in the middle of someone else's run.</span></li>
       </ul>
-    </div>
-    <div class="stats">
-      <div><b>0 of 10</b><p>runs differed from their baseline with estol, ten at once, in each of three rounds.</p></div>
-      <div><b>2.5×</b><p>sooner than a queue when the tests are heavy: 78.70&nbsp;s for four agents, against 196.37&nbsp;s.</p></div>
-      <div><b>0</b><p>containers left running between runs. The shared stack held on to 560&nbsp;MiB.</p></div>
     </div>
   </div>
 </section>
@@ -459,21 +468,21 @@ footer{padding:34px 0 44px;background:#12304A!important}
 <section class="how alt" id="how" aria-labelledby="how-h">
   <div class="wrap">
     <h2 id="how-h">Migrate once. Copy it for every run.</h2>
-    <p class="lede">estol runs your migrations one time and keeps the result as a Docker image. Each run starts from a copy, so nobody waits for migrations again until they change.</p>
+    <p class="lede">estol runs your migrations once and keeps the result as a Docker image. Every run after that starts from a copy, so you don't wait for migrations again until they change.</p>
     <ol class="flow">
       <li>
         <div class="box"><div class="files" aria-hidden="true"><span>.estol.json</span><span>schema.sql</span><span>migrations/</span></div></div>
         <svg class="wire" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><path d="M0 50H100"/></svg>
-        <h3>Describe your services</h3><p>One small file says which databases you need and which environment variables your tests already read.</p>
+        <h3>Describe your services</h3><p>One small file tells estol which databases you need and which environment variables your tests already read.</p>
       </li>
       <li>
         <div class="box gold"><svg viewBox="0 0 120 52" aria-hidden="true"><use href="#bottle"/></svg><b>Golden image</b><span>Schema loaded, data directory ready</span></div>
         <svg class="wire" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><path d="M0 50C50 50 50 14 100 14"/><path d="M0 50C50 50 50 32 100 32"/><path d="M0 50H100"/><path d="M0 50C50 50 50 68 100 68"/><path d="M0 50C50 50 50 86 100 86"/></svg>
-        <h3>Build the image once</h3><p>2.55&nbsp;s for a schema of 59 migrations. It is rebuilt only when your migrations or settings change.</p>
+        <h3>Build the image once</h3><p>That takes 2.55&nbsp;s for a schema of 59 migrations, and it only rebuilds when your migrations or settings change.</p>
       </li>
       <li>
         <div class="box leases" aria-hidden="true"><div><svg viewBox="0 0 120 52"><use href="#bottle"/></svg>agent 1<span>own ports</span></div><div><svg viewBox="0 0 120 52"><use href="#bottle"/></svg>agent 2<span>own ports</span></div><div><svg viewBox="0 0 120 52"><use href="#bottle"/></svg>agent 3<span>own ports</span></div><div><svg viewBox="0 0 120 52"><use href="#bottle"/></svg>agent 4<span>own ports</span></div><div><svg viewBox="0 0 120 52"><use href="#bottle"/></svg>agent 5<span>own ports</span></div></div>
-        <h3>Put <code>estol run --</code> before your test command</h3><p>The run gets fresh containers, and they are removed when it ends, fails or is interrupted.</p>
+        <h3>Put <code>estol run --</code> before your test command</h3><p>Each run gets fresh containers, and estol removes them when it finishes, fails or gets interrupted.</p>
       </li>
     </ol>
     <div class="terms">
@@ -502,14 +511,14 @@ postgres://admin:admin@127.0.0.1:35006/app?sslmode=disable
 127.0.0.1:35005
 41467</pre></div>
     </div>
-    <p class="cap">Real output. A second run took about 0.6&nbsp;s in total and left 0 leases and 0 containers behind.</p>
+    <p class="cap">That's real output. A second run took about 0.6&nbsp;s in total and left 0 leases and 0 containers behind.</p>
   </div>
 </section>
 
 <section id="compose" aria-labelledby="co-h">
   <div class="wrap">
-    <h2 id="co-h">Already have a compose file? Keep it.</h2>
-    <p class="lede">Name it in your profile, and every run gets its own copy of the whole stack. The file itself is not changed, so <code>docker compose up</code> keeps working for you and your CI.</p>
+    <h2 id="co-h">Keep your compose file.</h2>
+    <p class="lede">Put its name in your profile and every run gets its own copy of the stack. You don't touch the file itself, so <code>docker compose up</code> still works for you and your CI.</p>
     <div class="terms own">
       <div class="term night"><div class="term-h">examples/compose/.estol.json</div>
 <pre>{
@@ -530,58 +539,96 @@ postgres://admin:admin@127.0.0.1:35006/app?sslmode=disable
       <ul class="clash">
         <li><b>Fixed ports</b><span>Each run gets free ones, on 127.0.0.1 only.</span></li>
         <li><b>Fixed names</b><span>Containers, volumes and networks are named per run.</span></li>
-        <li><b>Seed jobs</b><span>A job has to finish before your command starts.</span></li>
-        <li><b>Shared state</b><span>External volumes, host networking and the like are refused, because two runs would meet in them. <code>estol check</code> lists every problem at once.</span></li>
+        <li><b>Seed jobs</b><span>A job finishes before your command starts.</span></li>
+        <li><b>Shared state</b><span>External volumes, host networking and things like that are refused because two runs would meet in them. <code>estol check</code> lists every problem at once.</span></li>
       </ul>
     </div>
-    <p class="cap">Two things to know. Every service needs a memory limit, in the compose file or in the profile. And compose services start from nothing in every run: only services listed in the profile itself get a prebuilt image. Tried with Postgres 16, MySQL 8.0, Redis, ElasticMQ and RustFS, but not yet with a real project's file. <a href="https://github.com/tzeelab/estol/blob/main/docs/compose.md">Read the compose guide</a></p>
+    <p class="cap">Two things to watch for: every service needs a memory limit in the compose file or the profile, and compose services start from nothing in every run because only services listed in the profile itself get a prebuilt image. We've tried it with Postgres 16, MySQL 8.0, Redis, ElasticMQ and RustFS, though not yet with a real project's file. <a href="https://github.com/tzeelab/estol/blob/main/docs/compose.md">Read the compose guide</a></p>
   </div>
 </section>
 
 <section class="alt" id="data" aria-labelledby="d-h">
   <div class="wrap">
     <h2 id="d-h">Load the data once, not in every run.</h2>
-    <p class="lede">Tests that need a full MongoDB or Elasticsearch spend their first seconds filling it. Name its data directory as a <code>snapshot</code>, and estol loads the data once, keeps it as an image, and starts every run from a copy.</p>
+    <p class="lede">Tests that need a full MongoDB or Elasticsearch spend their first seconds loading data. Point a <code>snapshot</code> at its data directory and estol loads the data once, keeps it as an image, and starts every run from a copy.</p>
     <div class="terms own">
       <div class="card">
-        <div class="card-h"><h3>Time until the data is there</h3><button class="tbl-btn" type="button" aria-pressed="false" data-tbl="data">Table</button></div>
+        <div class="card-h"><h3>Time until the data is ready</h3><button class="tbl-btn" type="button" aria-pressed="false" data-tbl="data">Table</button></div>
         <p class="sub">Lower is better</p>
         <div class="legend" aria-hidden="true"><span><i style="background:var(--gray)"></i>load it in every run</span><span><i style="background:var(--accent)"></i>estol, from a snapshot</span></div>
         <div id="c-data"></div>
       </div>
       <ul class="clash">
-        <li><b>MongoDB</b><span>Starts in under a second, so most of the wait was loading.</span></li>
-        <li><b>Elasticsearch</b><span>Needs 6 to 8&nbsp;s to start, and a snapshot can't shorten that. Loading 2 million documents adds about 26&nbsp;s, and that part goes away.</span></li>
-        <li><b>Little data</b><span>Little to save. With 25,000 documents, Elasticsearch gains about a second. An empty MongoDB takes 0.75&nbsp;s with estol, and 0.67&nbsp;s with plain <code>docker run</code>.</span></li>
-        <li><b>Reset</b><span><code>estol reset</code> brings 400,000 MongoDB documents back in 1.14&nbsp;s, on the same port.</span></li>
+        <li><b>MongoDB</b><span>It starts in under a second, so loading the data was most of the wait.</span></li>
+        <li><b>Elasticsearch</b><span>It needs 6 to 8&nbsp;s to start, and a snapshot can't cut that down. Loading 2 million documents adds about 26&nbsp;s, and that's the part that goes away.</span></li>
+        <li><b>Small datasets</b><span>There's less to save here. With 25,000 documents, Elasticsearch only gains about a second, and an empty MongoDB takes 0.75&nbsp;s with estol versus 0.67&nbsp;s with plain <code>docker run</code>.</span></li>
+        <li><b>Reset</b><span><code>estol reset</code> brings 400,000 MongoDB documents back in 1.14&nbsp;s on the same port.</span></li>
       </ul>
     </div>
-    <p class="cap">Medians, one at a time, with data made up for the test. The image is built once, and again when your fixtures change: 19.70&nbsp;s, 7.02&nbsp;s, 40.56&nbsp;s and 16.94&nbsp;s, in the order of the chart. Elasticsearch was loaded by one client. The 10.32&nbsp;s for MongoDB was measured a day before its snapshot, on a quieter machine; on the busier day loading took longer. <a href="https://github.com/tzeelab/estol/blob/main/docs/services.md#loading-in-every-run-against-a-snapshot-2026-12-24-v020">All runs and the method</a></p>
+    <p class="cap">These are medians measured one at a time on synthetic test data. The image builds once and again when your fixtures change: 19.70&nbsp;s, 7.02&nbsp;s, 40.56&nbsp;s and 16.94&nbsp;s, in the order of the chart. Elasticsearch was loaded by one client, and the 10.32&nbsp;s for MongoDB was measured a day before the snapshot figure, on a quieter machine. Loading took longer on the busier day. <a href="https://github.com/tzeelab/estol/blob/main/docs/services.md#loading-in-every-run-against-a-snapshot-2026-12-24-v020">All runs and the method</a></p>
   </div>
 </section>
 
-<section id="features" aria-labelledby="f-h">
+<section id="races" aria-labelledby="r-h">
+  <div class="wrap">
+    <h2 id="r-h">Repeat a race condition until you can see it.</h2>
+    <p class="lede">Two customers grab the last coupon at the same moment, and both get it. On a shared database you get one go at that before somebody has to reset the data. With estol every try starts from the same data, so you can try forty times, eight at a time.</p>
+    <div class="tries">
+      <figure><figcaption><h3>Without the lock</h3><p>Both customers got the coupon in <b>38 of 40</b> tries.</p></figcaption><svg viewBox="0 -6 588 168" role="img" aria-label="40 bottles, one per try. 38 are tipped over."><use href="#bottle" x="0" y="0" width="48" height="21" transform="rotate(24 24 11)"/><use href="#bottle" x="60" y="0" width="48" height="21" transform="rotate(-17 84 11)"/><use href="#bottle" x="120" y="0" width="48" height="21" transform="rotate(8 144 11)"/><use href="#bottle" x="180" y="0" width="48" height="21" transform="rotate(28 204 11)"/><use href="#bottle" x="240" y="0" width="48" height="21" transform="rotate(-21 264 11)"/><use href="#bottle" x="300" y="0" width="48" height="21" transform="rotate(14 324 11)"/><use href="#bottle" x="360" y="0" width="48" height="21" transform="rotate(-26 384 11)"/><use href="#bottle" x="420" y="0" width="48" height="21" transform="rotate(24 444 11)"/><use href="#bottle" x="480" y="0" width="48" height="21" transform="rotate(-17 504 11)"/><use href="#bottle" x="540" y="0" width="48" height="21" transform="rotate(8 564 11)"/><use href="#bottle" x="0" y="44" width="48" height="21" transform="rotate(28 24 55)"/><use href="#bottle" x="60" y="44" width="48" height="21" transform="rotate(-21 84 55)"/><use href="#bottle" x="120" y="44" width="48" height="21" transform="rotate(14 144 55)"/><use href="#bottle" x="180" y="44" width="48" height="21" transform="rotate(-26 204 55)"/><use href="#bottle" x="240" y="44" width="48" height="21" transform="rotate(24 264 55)"/><use href="#bottle" x="300" y="44" width="48" height="21" transform="rotate(-17 324 55)"/><use href="#bottle" x="360" y="44" width="48" height="21" transform="rotate(8 384 55)"/><use href="#bottle" x="420" y="44" width="48" height="21" transform="rotate(28 444 55)"/><use href="#bottle" x="480" y="44" width="48" height="21" transform="rotate(-21 504 55)"/><use href="#bottle" x="540" y="44" width="48" height="21" transform="rotate(14 564 55)"/><use href="#bottle" x="0" y="88" width="48" height="21" transform="rotate(-26 24 99)"/><use href="#bottle" x="60" y="88" width="48" height="21" transform="rotate(24 84 99)"/><use href="#bottle" x="120" y="88" width="48" height="21" transform="rotate(-17 144 99)"/><use href="#bottle" x="180" y="88" width="48" height="21" transform="rotate(8 204 99)"/><use href="#bottle" x="240" y="88" width="48" height="21" transform="rotate(28 264 99)"/><use href="#bottle" x="300" y="88" width="48" height="21" transform="rotate(-21 324 99)"/><use href="#bottle" x="360" y="88" width="48" height="21" transform="rotate(14 384 99)"/><use href="#bottle" x="420" y="88" width="48" height="21" transform="rotate(-26 444 99)"/><use href="#bottle" x="480" y="88" width="48" height="21" transform="rotate(24 504 99)"/><use href="#bottle" x="540" y="88" width="48" height="21" transform="rotate(-17 564 99)"/><use href="#bottle" x="0" y="132" width="48" height="21" transform="rotate(8 24 143)"/><use href="#bottle" x="60" y="132" width="48" height="21" transform="rotate(28 84 143)"/><use href="#bottle" x="120" y="132" width="48" height="21" transform="rotate(-21 144 143)"/><use href="#bottle" x="180" y="132" width="48" height="21" transform="rotate(14 204 143)"/><use href="#bottle" x="240" y="132" width="48" height="21" transform="rotate(-26 264 143)"/><use href="#bottle" x="300" y="132" width="48" height="21" transform="rotate(24 324 143)"/><use href="#bottle" x="360" y="132" width="48" height="21" transform="rotate(-17 384 143)"/><use href="#bottle" x="420" y="132" width="48" height="21" transform="rotate(8 444 143)"/><use class="up" href="#bottle" x="480" y="132" width="48" height="21"/><use class="up" href="#bottle" x="540" y="132" width="48" height="21"/></svg></figure>
+      <figure class="ok"><figcaption><h3>With the lock</h3><p>Both customers got the coupon in <b>0 of 40</b> tries.</p></figcaption><svg viewBox="0 -6 588 168" role="img" aria-label="40 bottles, one per try. All are upright."><use class="up" href="#bottle" x="0" y="0" width="48" height="21"/><use class="up" href="#bottle" x="60" y="0" width="48" height="21"/><use class="up" href="#bottle" x="120" y="0" width="48" height="21"/><use class="up" href="#bottle" x="180" y="0" width="48" height="21"/><use class="up" href="#bottle" x="240" y="0" width="48" height="21"/><use class="up" href="#bottle" x="300" y="0" width="48" height="21"/><use class="up" href="#bottle" x="360" y="0" width="48" height="21"/><use class="up" href="#bottle" x="420" y="0" width="48" height="21"/><use class="up" href="#bottle" x="480" y="0" width="48" height="21"/><use class="up" href="#bottle" x="540" y="0" width="48" height="21"/><use class="up" href="#bottle" x="0" y="44" width="48" height="21"/><use class="up" href="#bottle" x="60" y="44" width="48" height="21"/><use class="up" href="#bottle" x="120" y="44" width="48" height="21"/><use class="up" href="#bottle" x="180" y="44" width="48" height="21"/><use class="up" href="#bottle" x="240" y="44" width="48" height="21"/><use class="up" href="#bottle" x="300" y="44" width="48" height="21"/><use class="up" href="#bottle" x="360" y="44" width="48" height="21"/><use class="up" href="#bottle" x="420" y="44" width="48" height="21"/><use class="up" href="#bottle" x="480" y="44" width="48" height="21"/><use class="up" href="#bottle" x="540" y="44" width="48" height="21"/><use class="up" href="#bottle" x="0" y="88" width="48" height="21"/><use class="up" href="#bottle" x="60" y="88" width="48" height="21"/><use class="up" href="#bottle" x="120" y="88" width="48" height="21"/><use class="up" href="#bottle" x="180" y="88" width="48" height="21"/><use class="up" href="#bottle" x="240" y="88" width="48" height="21"/><use class="up" href="#bottle" x="300" y="88" width="48" height="21"/><use class="up" href="#bottle" x="360" y="88" width="48" height="21"/><use class="up" href="#bottle" x="420" y="88" width="48" height="21"/><use class="up" href="#bottle" x="480" y="88" width="48" height="21"/><use class="up" href="#bottle" x="540" y="88" width="48" height="21"/><use class="up" href="#bottle" x="0" y="132" width="48" height="21"/><use class="up" href="#bottle" x="60" y="132" width="48" height="21"/><use class="up" href="#bottle" x="120" y="132" width="48" height="21"/><use class="up" href="#bottle" x="180" y="132" width="48" height="21"/><use class="up" href="#bottle" x="240" y="132" width="48" height="21"/><use class="up" href="#bottle" x="300" y="132" width="48" height="21"/><use class="up" href="#bottle" x="360" y="132" width="48" height="21"/><use class="up" href="#bottle" x="420" y="132" width="48" height="21"/><use class="up" href="#bottle" x="480" y="132" width="48" height="21"/><use class="up" href="#bottle" x="540" y="132" width="48" height="21"/></svg></figure>
+    </div>
+    <div class="terms own">
+      <div class="stack">
+      <div class="term night"><div class="term-h">redeem.sql, without the lock</div>
+<pre>BEGIN;
+SELECT uses_left FROM coupons WHERE code = 'WELCOME' \gset
+\if :uses_left &gt; 0
+INSERT INTO redemptions (code) VALUES ('WELCOME');
+UPDATE coupons SET uses_left = :uses_left - 1 WHERE code = 'WELCOME';
+\endif
+COMMIT;</pre></div>
+      <div class="term night"><div class="term-h">Forty tries, eight at a time</div>
+<pre><span class="p">$</span> seq 40 | xargs -P 8 -I{} estol run --wait 2m -- ./try.sh 2&gt;/dev/null | sort | uniq -c
+<span class="o">  36 one coupon, 2 redemptions</span></pre></div>
+      </div>
+      <ul class="clash">
+        <li><b>Races</b><span>This is where it helps most. Forty tries took 8.0&nbsp;s with eight running at once and 24.3&nbsp;s one after another, so it's quick to run them again after a fix and see if it holds.</span></li>
+        <li><b>Hard conditions</b><span>It's also handy for awkward conditions. Give Postgres eight connections, a 50 ms lock timeout or a tight memory limit in the profile, and see how your code copes without bothering other agents.</span></li>
+        <li><b>Load tests</b><span>Use it to see what breaks under load, not to measure how much traffic you can serve. The data sits in memory and runs share the CPU: the same pgbench test gave 31,990 transactions per second in one lease, 16,605 in a plain container, and 6,047 to 6,906 in each of four leases at once.</span></li>
+      </ul>
+    </div>
+    <p class="cap">The drawing shows the last of three rounds with eight runs at once, sorted. Without the lock the race showed up in 238 of 240 tries, and with it in 0 of 240. This one is easy to hit because pgbench starts both customers together; a race in your app will show up less often, and a clean run never proves there isn't one. <a href="https://github.com/tzeelab/estol/blob/main/docs/benchmarks.md#repeating-a-race-and-why-a-lease-is-not-a-load-test">The method and all rounds</a></p>
+  </div>
+</section>
+
+<section class="alt" id="features" aria-labelledby="f-h">
   <div class="wrap">
     <h2 id="f-h">The test harness you don't have to write.</h2>
-    <p class="lede">You could build this yourself, and a good hand-written harness is just as fast. These are the parts you would then have to maintain.</p>
-    <div class="feats">
-      <article><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3v5M15 3v5M6 8h12v4a6 6 0 0 1-12 0ZM12 18v3"/></svg><h3>Free ports, handed to your tests</h3><p>Docker picks the ports. estol puts them in the variable names your tests already read.</p></article>
-      <article><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 6 5 5-5 5M12 18h8"/></svg><h3>Any language, any command</h3><p>estol wraps the command from outside. There is nothing to import into your tests.</p></article>
-      <article><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5"/></svg><h3>Cleans up after a crash</h3><p>If an agent is killed, a later run finds its containers by their labels and removes them.</p></article>
-      <article><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 17a8 8 0 1 1 16 0M12 17l4-5M3 20h18"/></svg><h3>Knows when the machine is full</h3><p>Each lease counts by the memory it needs. When the next one doesn't fit, it fails at once, or waits its turn with <code>--wait</code>.</p></article>
-      <article><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.500" cy="10.500" r="6.500"/><path d="m15.500 15.500 5 5M7.800 10.600l2 2 3.500-4"/></svg><h3>Checks the profile first</h3><p><code>estol check</code> shows the services, ports and variables a run would get, and finds mistakes before a container starts.</p></article>
-      <article><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12a8 8 0 1 0 2.600-5.900M4 4v5h5M12 8v4l3 2"/></svg><h3>Back to a clean state</h3><p><code>estol reset</code> puts a lease's databases back to the image, on the same ports. Handy when an agent has made a mess of them.</p></article>
-      <article><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h9M4 12h7M4 18h7M15 15l2.500 2.500L22 12"/></svg><h3>Set-up steps per run</h3><p>Create buckets or topics with <code>after_ready</code>. If a step fails, your tests don't start, so it can't pass for a test failure.</p></article>
-      <article><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6.500" cy="5.500" r="2.500"/><circle cx="6.500" cy="18.500" r="2.500"/><circle cx="17.500" cy="7.500" r="2.500"/><path d="M6.500 8v8M17.500 10c0 4-11 2-11 6"/></svg><h3>Follows your branches</h3><p>The image is keyed by your migration files, so a branch with new migrations builds its own on first use.</p></article>
-      <article><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 2.500 20h19ZM12 10v4.500M12 17.300v.1"/></svg><h3>Tells an outage from a bug</h3><p>If estol itself fails, it exits with 125. If a database dies during a failing run, it prints <code>LEASE LOST</code>, so the agent does not debug the wrong thing.</p></article>
+    <p class="lede">You could build this yourself, and a good hand-written harness is just as fast. Here's the maintenance you'd take on.</p>
+    <div class="parts">
+      <section aria-label="Before the run"><h3>Before the run</h3><dl>
+        <div><dt>Checks the profile first</dt><dd><code>estol check</code> shows you the services, ports and variables a run would get, so you catch mistakes before a container starts.</dd></div>
+        <div><dt>Follows your branches</dt><dd>The image is keyed by your migration files, so a branch with new migrations builds its own the first time you use it.</dd></div>
+        <div><dt>Set-up steps per run</dt><dd>You can create buckets or topics with <code>after_ready</code>, and if a step fails your tests don't start, so a failed set-up step can't be mistaken for a test failure.</dd></div>
+      </dl></section>
+      <section aria-label="While it runs"><h3>While it runs</h3><dl>
+        <div><dt>Free ports, handed to your tests</dt><dd>Docker picks the ports, and estol puts them into the environment variables your tests already read.</dd></div>
+        <div><dt>Any language, any command</dt><dd>estol wraps the command from outside, so you don't have to import anything into your tests.</dd></div>
+        <div><dt>Knows when the machine is full</dt><dd>Each lease counts by the memory it needs; when the next one doesn't fit in what is left, it fails at once, or waits its turn with <code>--wait</code>.</dd></div>
+      </dl></section>
+      <section aria-label="When it stops, or crashes"><h3>When it stops, or crashes</h3><dl>
+        <div><dt>Cleans up after a crash</dt><dd>If an agent gets killed, a later run finds its containers by their labels and removes them.</dd></div>
+        <div><dt>Back to a clean state</dt><dd><code>estol reset</code> puts a lease's databases back to the image on the same ports, which is handy when an agent leaves a mess.</dd></div>
+        <div><dt>Tells an outage from a bug</dt><dd>If estol itself fails, it exits with 125. If a database dies during a failing run, it prints <code>LEASE LOST</code> so the agent doesn't debug the wrong thing.</dd></div>
+      </dl></section>
     </div>
   </div>
 </section>
 
-<section class="alt" id="compare" aria-labelledby="c-h">
+<section id="compare" aria-labelledby="c-h">
   <div class="wrap">
     <h2 id="c-h">Five ways to run five agents.</h2>
-    <p class="lede">The same compiled tests, on the same machine, set up five different ways. Two of them ran in parallel and got the right results both times. Only one of those two is already written.</p>
+    <p class="lede">We ran the same compiled tests on the same machine with five setups. Two ran in parallel and got the right results both times, and one of those is a finished tool while the other is a harness you'd have to write yourself.</p>
     <div class="mx" tabindex="0" role="region" aria-label="Comparison table">
       <table>
         <thead><tr><td></td><th scope="col" class="us">estol</th><th scope="col">Shared stack</th><th scope="col">Shared stack and a lock</th><th scope="col">Template database</th><th scope="col">Hand-written containers<small>testcontainers style</small></th></tr></thead>
@@ -597,14 +644,14 @@ postgres://admin:admin@127.0.0.1:35006/app?sslmode=disable
         </tbody>
       </table>
     </div>
-    <p class="cap">Medians, n=5 for the short groups and n=3 for the heavy ones. The hand-written harness does what testcontainers does; the library itself was not run. The template database went wrong because some tests create databases under fixed names.</p>
+    <p class="cap">Medians, with n=5 for the short groups and n=3 for the heavy ones. The hand-written harness does what testcontainers does, though the library itself was not run. The template database gave wrong results because some tests create databases under fixed names.</p>
   </div>
 </section>
 
-<section class="bench" id="benchmarks" aria-labelledby="b-h">
+<section class="bench alt" id="benchmarks" aria-labelledby="b-h">
   <div class="wrap">
     <h2 id="b-h">The numbers, including the ones it loses.</h2>
-    <p class="lede">One Go service with 59 migrations, on an Apple M4 Pro with a Docker VM of 4 CPU and 6&nbsp;GiB. Bars are medians and whiskers run from min to max.</p>
+    <p class="lede">This is one Go service with 59 migrations on an Apple M4 Pro, with a Docker VM at 4 CPU and 6&nbsp;GiB. Bars are medians and whiskers run from min to max.</p>
     <div class="filters" role="group" aria-label="Test scenario" id="tabs"></div>
     <div class="cards">
       <div class="card"><div class="card-h"><h3>Time until every agent is done</h3><button class="tbl-btn" type="button" aria-pressed="false" data-tbl="time">Table</button></div><p class="sub">Lower is better</p><div id="c-time"></div></div>
@@ -617,17 +664,17 @@ postgres://admin:admin@127.0.0.1:35006/app?sslmode=disable
         <p class="sub">One at a time, n=5</p>
         <div class="legend" aria-hidden="true"><span><i style="background:var(--gray)"></i>empty container, no estol</span><span><i style="background:var(--accent)"></i>estol, schema already loaded</span></div>
         <div id="c-start"></div>
-        <p class="cap">Redis is slower with estol: it has no schema to preload, so a lease only adds work.</p>
+        <p class="cap">Redis is slower with estol because there's no schema to preload, so a lease only adds overhead.</p>
       </div>
       <div class="card">
         <div class="card-h"><h3>Ten runs at once</h3><button class="tbl-btn" type="button" aria-pressed="false" data-tbl="ten">Table</button></div>
         <p class="sub">Each with its own Postgres and Redis, on one 6&nbsp;GiB VM</p>
         <div class="tenfleet" aria-hidden="true"><svg viewBox="0 0 120 52"><use href="#bottle"/></svg><svg viewBox="0 0 120 52"><use href="#bottle"/></svg><svg viewBox="0 0 120 52"><use href="#bottle"/></svg><svg viewBox="0 0 120 52"><use href="#bottle"/></svg><svg viewBox="0 0 120 52"><use href="#bottle"/></svg><svg viewBox="0 0 120 52"><use href="#bottle"/></svg><svg viewBox="0 0 120 52"><use href="#bottle"/></svg><svg viewBox="0 0 120 52"><use href="#bottle"/></svg><svg viewBox="0 0 120 52"><use href="#bottle"/></svg><svg viewBox="0 0 120 52"><use href="#bottle"/></svg></div>
         <div id="c-ten"></div>
-        <p class="cap">In all three rounds 0 of 10 runs differed from their baseline and 0 leases were left. The VM peaked at 3143&nbsp;MiB. The one-after-another figure is added up from single runs, not measured.</p>
+        <p class="cap">Across all three rounds, 0 of 10 runs differed from their baseline and 0 leases were left behind. The VM peaked at 3143&nbsp;MiB, and the one-after-another figure is added up from single runs rather than measured.</p>
       </div>
     </div>
-    <p class="cap">Every figure comes from <a href="https://github.com/tzeelab/estol/blob/main/docs/benchmarks.md">docs/benchmarks.md</a>, <a href="https://github.com/tzeelab/estol/blob/main/docs/services.md">docs/services.md</a> or the README. The first says which script produced each one, which you can rerun, and what the limits are.</p>
+    <p class="cap">Every figure comes from <a href="https://github.com/tzeelab/estol/blob/main/docs/benchmarks.md">docs/benchmarks.md</a>, <a href="https://github.com/tzeelab/estol/blob/main/docs/services.md">docs/services.md</a> or the README. The first file says which script produced each figure, which ones you can rerun, and what the limits are.</p>
   </div>
 </section>
 
@@ -635,8 +682,8 @@ postgres://admin:admin@127.0.0.1:35006/app?sslmode=disable
   <div class="wrap grid">
     <div>
       <h2 id="a-h">Paste six lines. Your agents do the rest.</h2>
-      <p class="lede">Put this in <code>CLAUDE.md</code> or <code>AGENTS.md</code>. Any agent that can run a shell command can use estol: it is the test command you already have, with two words in front.</p>
-      <div class="trial"><b>All three</b><p>agents in one trial used estol for every test run. Their task did not mention it, only the <code>CLAUDE.md</code> did. The usual database ports were blocked, and it was a short trial, not a benchmark.</p></div>
+      <p class="lede">Put this in <code>CLAUDE.md</code> or <code>AGENTS.md</code>. Any agent that can run a shell command can use estol: it's just your test command with two words in front.</p>
+      <div class="trial"><b>All three</b><p>agents in one trial used estol for every test run. Their task didn't mention it, only <code>CLAUDE.md</code> did. The usual database ports were blocked, and it was a short trial rather than a benchmark.</p></div>
     </div>
     <div class="term"><div class="term-h">CLAUDE.md<button class="copy" type="button" data-copy="#claude" aria-label="Copy the CLAUDE.md section">Copy</button></div>
 <pre id="claude">Run integration and e2e tests through estol, never against fixed ports or a shared database:
@@ -654,16 +701,16 @@ Do not edit .estol.json unless the task is about the profile.</pre>
     <h2 id="t-h">Is it for you?</h2>
     <div class="fit">
       <div class="go"><h3>Use estol when</h3><ul>
-        <li><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m2 8.500 4 4 8-9"/></svg><b>Several agents work on one repository</b> and their tests touch its databases at the same time, on one machine.</li>
-        <li><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m2 8.500 4 4 8-9"/></svg><b>You are queueing test runs today.</b> Four heavy groups took 78.70&nbsp;s with estol and 196.37&nbsp;s behind a lock.</li>
-        <li><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m2 8.500 4 4 8-9"/></svg><b>Your tests create their own databases.</b> Under fixed names, those collide even with a template database per agent.</li>
+        <li><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m2 8.500 4 4 8-9"/></svg><b>Several agents work on one repository</b> and their tests touch its databases at the same time on one machine.</li>
+        <li><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m2 8.500 4 4 8-9"/></svg><b>You're queueing test runs today.</b> Four heavy groups took 78.70&nbsp;s with estol and 196.37&nbsp;s behind a lock.</li>
+        <li><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m2 8.500 4 4 8-9"/></svg><b>Your tests create their own databases.</b> Fixed names still collide even if you give each agent a template database.</li>
         <li><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m2 8.500 4 4 8-9"/></svg><b>You don't want databases running all day.</b> Nothing stays up between runs.</li>
       </ul></div>
       <div><h3>Skip it when</h3><ul>
-        <li><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3l10 10M13 3 3 13"/></svg><b>You run one test at a time.</b> A shared stack that is already up is ready in 0.03&nbsp;s. estol adds about 0.55&nbsp;s per run.</li>
-        <li><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3l10 10M13 3 3 13"/></svg><b>Memory is tight.</b> Once the tests were patched to allow it, a template database did four heavy groups in 452&nbsp;MiB. estol took 1128&nbsp;MiB.</li>
-        <li><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3l10 10M13 3 3 13"/></svg><b>You only need Redis.</b> A plain container is ready in 0.13&nbsp;s, a lease in 0.25&nbsp;s.</li>
-        <li><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3l10 10M13 3 3 13"/></svg><b>You are on Windows, or Docker runs on another machine.</b> Neither is supported. Docker Desktop, OrbStack and Intel Macs are untested.</li>
+        <li><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3l10 10M13 3 3 13"/></svg><b>You run one test at a time.</b> A shared stack that's already up answers in 0.03&nbsp;s, and estol adds about 0.55&nbsp;s per run.</li>
+        <li><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3l10 10M13 3 3 13"/></svg><b>Memory is tight.</b> With the tests patched to allow it, a template database ran four heavy groups in 452&nbsp;MiB, while estol took 1128&nbsp;MiB.</li>
+        <li><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3l10 10M13 3 3 13"/></svg><b>You only need Redis.</b> A plain container is ready in 0.13&nbsp;s, and a lease takes 0.25&nbsp;s.</li>
+        <li><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3l10 10M13 3 3 13"/></svg><b>You're on Windows, or Docker runs on another machine.</b> Neither is supported, and Docker Desktop, OrbStack and Intel Macs are untested.</li>
       </ul></div>
     </div>
   </div>
@@ -674,12 +721,12 @@ Do not edit .estol.json unless the task is about the profile.</pre>
     <div class="qs">
       <div>
         <h2 id="i-h">Your first database in four steps.</h2>
-        <p class="lede">You need Docker on the same machine, and Go 1.27 or newer to build.</p>
+        <p class="lede">You need Docker on the same machine, and Go 1.27 or newer if you're building it.</p>
         <ol class="steps">
-          <li><div><h3>Pull the images</h3><p>estol never pulls anything on its own.</p></div></li>
-          <li><div><h3>Build estol</h3><p>Or use one of the other ways below.</p></div></li>
-          <li><div><h3>Check the profile</h3><p>It prints the services and variables a run would get. No Docker needed.</p></div></li>
-          <li><div><h3>Run something</h3><p>Then swap the <code>sh -c</code> for your own test command.</p></div></li>
+          <li><div><h3>Pull the images</h3><p>estol never pulls images on its own.</p></div></li>
+          <li><div><h3>Build estol</h3><p>Or use one of the other options below.</p></div></li>
+          <li><div><h3>Check the profile</h3><p>It prints the services and variables a run would get, and you don't need Docker for that.</p></div></li>
+          <li><div><h3>Run something</h3><p>Then swap <code>sh -c</code> for your own test command.</p></div></li>
         </ol>
       </div>
       <div class="term night"><div class="term-h">Quickstart</div>
@@ -699,10 +746,10 @@ Do not edit .estol.json unless the task is about the profile.</pre>
       </div>
     </div>
     <div class="ways">
-      <div class="card"><h3>With Go</h3><pre class="night">go install github.com/tzeelab/estol@latest</pre><p>Puts <code>estol</code> in <code>$(go env GOPATH)/bin</code>.</p></div>
-      <div class="card"><h3>Release tarball</h3><pre class="night">grep darwin_arm64 checksums.txt | shasum -a 256 -c -</pre><p>macOS and Linux, arm64 and amd64, on the <a href="https://github.com/tzeelab/estol/releases">Releases page</a>. The binaries are not notarised.</p></div>
+      <div class="card"><h3>With Go</h3><pre class="night">go install github.com/tzeelab/estol@latest</pre><p>It puts <code>estol</code> in <code>$(go env GOPATH)/bin</code>.</p></div>
+      <div class="card"><h3>Release tarball</h3><pre class="night">grep darwin_arm64 checksums.txt | shasum -a 256 -c -</pre><p>macOS and Linux, arm64 and amd64, on the <a href="https://github.com/tzeelab/estol/releases">Releases page</a>. The binaries aren't notarised.</p></div>
       <div class="card"><h3>From source</h3><pre class="night">git clone https://github.com/tzeelab/estol
-cd estol &amp;&amp; go build -o estol .</pre><p>Standard library only, so there is nothing else to fetch.</p></div>
+cd estol &amp;&amp; go build -o estol .</pre><p>It uses the standard library only, so there's nothing else to fetch.</p></div>
     </div>
   </div>
 </section>
@@ -714,13 +761,13 @@ cd estol &amp;&amp; go build -o estol .</pre><p>Standard library only, so there 
       <p class="lede">The long answers are in the <a href="https://github.com/tzeelab/estol#readme">README</a> and the <a href="https://github.com/tzeelab/estol/blob/main/docs/design.md">design notes</a>.</p>
     </div>
     <div class="qa">
-      <details open><summary>Do I have to change my tests?</summary><p>Not if they read their addresses from the environment. The profile maps each database to the variable names your tests already use. Only tests that hard-code a host or a port have to stop doing so.</p></details>
-      <details><summary>Why not testcontainers?</summary><p>If your tests already use it and you are happy, stay with it. testcontainers is a library inside your test code, for the languages it has bindings for. estol sits outside: one profile covers every test command in the repository, the migrations are already in the image, which saves about 0.5&nbsp;s per run against a hand-written harness of that kind, and one limit is shared by all agents on the machine.</p></details>
-      <details><summary>What happens when an agent crashes?</summary><p><code>estol run</code> removes its containers and volumes when the command ends, fails or is interrupted. If estol itself is killed, the next <code>up</code>, <code>run</code> or <code>gc</code> sees that the owner is gone and removes what it left, once the lease is two minutes old.</p></details>
-      <details><summary>How many agents can run at once?</summary><p>Up to 12, as long as they fit in the memory of your Docker VM. A lease with bigger services counts for more. The 6&nbsp;GiB VM tested holds 12 small ones, and ten runs at once peaked at 3143&nbsp;MiB. <code>estol ls</code> shows who holds the slots.</p></details>
-      <details><summary>Is it safe to hand to an agent?</summary><p>Services are published on 127.0.0.1 only. A profile is code, though: its <code>migrate</code> and <code>after_ready</code> commands run on your machine with your rights, so an agent that can edit <code>.estol.json</code> can run host commands. A compose file is code too: it can mount host paths. Read both before you run estol in a repository you did not write.</p></details>
-      <details><summary>How mature is it?</summary><p>Pre-1.0, and the profile format may change. It was developed and measured on macOS on Apple Silicon with colima. On Linux, the Docker tests pass in CI, without the heavier services. The numbers come from one machine and one private Go service, and the author wrote the setups it was compared with.</p></details>
-      <details><summary>What does the name mean?</summary><p>estol is Catalan for a fleet, said es-TOL. Each agent is a ship, and each ship gets its own bottle.</p></details>
+      <details open><summary>Do I have to change my tests?</summary><p>Not if they read their addresses from the environment. The profile maps each database to the variable names your tests already use, so only tests that hard-code a host or port have to change.</p></details>
+      <details><summary>Why not testcontainers?</summary><p>If your tests already use it and you're happy with it, stick with it. testcontainers lives inside your test code for the languages it supports, whereas estol sits outside: one profile covers every test command in the repo, migrations are already in the image (saving about 0.5&nbsp;s per run over a hand-written harness of that kind), and one limit covers all agents on the machine.</p></details>
+      <details><summary>What happens when an agent crashes?</summary><p><code>estol run</code> removes its containers and volumes when the command ends, fails or gets interrupted. If estol itself is killed, the next <code>up</code>, <code>run</code> or <code>gc</code> sees the owner is gone and cleans up once the lease is two minutes old.</p></details>
+      <details><summary>How many agents can run at once?</summary><p>Up to 12, as long as they fit in your Docker VM's memory. Bigger services count for more; the 6&nbsp;GiB VM we tested holds 12 small ones, and ten runs at once peaked at 3143&nbsp;MiB. <code>estol ls</code> shows who holds the slots.</p></details>
+      <details><summary>Is it safe to hand to an agent?</summary><p>Services are published on 127.0.0.1 only. A profile is code, though: its <code>migrate</code> and <code>after_ready</code> commands run on your machine with your permissions, so an agent that can edit <code>.estol.json</code> can run host commands. A compose file is code too, because it can mount host paths. Read both before you run estol in a repository you didn't write.</p></details>
+      <details><summary>How mature is it?</summary><p>It's pre-1.0, so the profile format may change. It was developed and measured on macOS on Apple Silicon with colima, and on Linux the Docker tests pass in CI without the heavier services. The numbers come from one machine and one private Go service, and the author wrote the setups it was compared with.</p></details>
+      <details><summary>What does the name mean?</summary><p>estol is Catalan for a fleet, pronounced es-TOL. Each agent is a ship, and each ship gets its own bottle.</p></details>
     </div>
   </div>
 </section>
@@ -728,7 +775,7 @@ cd estol &amp;&amp; go build -o estol .</pre><p>Standard library only, so there 
 <section class="final night" aria-labelledby="z-h">
   <div class="wrap">
     <h2 id="z-h">One bottle<br>per agent.</h2>
-    <p class="lede">Write one profile, and let every agent test at the same time.</p>
+    <p class="lede">Write one profile and let every agent run its tests at the same time.</p>
     <div class="get">
       <div class="install"><code id="inst2">go install github.com/tzeelab/estol@latest</code><button class="copy" type="button" data-copy="#inst2" aria-label="Copy the install command">Copy</button></div>
       <a class="btn" href="https://github.com/tzeelab/estol#quickstart">Read the quickstart</a>
@@ -763,7 +810,8 @@ cd estol &amp;&amp; go build -o estol .</pre><p>Standard library only, so there 
   </div>
 </footer>
 
-<div class="tip" id="tip" role="tooltip"></div>
+<div class="tip" id="tip" aria-hidden="true"></div>
+<div class="sr" id="say" role="status"></div>
 
 <script type="application/json" id="bench">
 {
@@ -842,7 +890,7 @@ $('#theme').addEventListener('click',function(){
 /* copy */
 $$('[data-copy]').forEach(function(b){b.addEventListener('click',function(){
   var t=$(b.dataset.copy).textContent;
-  (navigator.clipboard?navigator.clipboard.writeText(t):Promise.reject()).then(function(){b.textContent='Copied';setTimeout(function(){b.textContent='Copy'},1400)},function(){b.textContent='Press Ctrl+C';var r=document.createRange();r.selectNodeContents($(b.dataset.copy));var s=getSelection();s.removeAllRanges();s.addRange(r)});
+  (navigator.clipboard?navigator.clipboard.writeText(t):Promise.reject()).then(function(){b.textContent='Copied';$('#say').textContent='Copied';setTimeout(function(){b.textContent='Copy';$('#say').textContent=''},1400)},function(){b.textContent='Press Ctrl+C';var r=document.createRange();r.selectNodeContents($(b.dataset.copy));var s=getSelection();s.removeAllRanges();s.addRange(r)});
 })});
 
 /* ---------- the race: measured totals, drawn pace ---------- */
@@ -876,17 +924,29 @@ $$('[data-copy]').forEach(function(b){b.addEventListener('click',function(){
     L.estol.forEach(function(l,i){l.style.setProperty('--p',clamp(t/(E*paceE[i])))});
     F.estol.textContent=Math.min(t,E).toFixed(2)+' s';
   }
-  var raf=0;
+  /* one button starts and stops everything that moves: the race and the bottles in the hero */
+  var raf=0,btn=$('#replay'),hero=root.closest('.hero');
+  function stop(t){cancelAnimationFrame(raf);raf=0;hero.classList.remove('sailing');$('span',btn).textContent='Replay';draw(t)}
   function run(){
-    cancelAnimationFrame(raf);var t0=null;
+    var t0=null;hero.classList.add('sailing');$('span',btn).textContent='Stop';
     (function step(now){
-      if(now!=null){if(t0==null)t0=now;var t=(now-t0)/1000;draw(t);if(t>=Q){draw(Q);return}}
+      if(now!=null){if(t0==null)t0=now;var t=(now-t0)/1000;if(t>=Q){stop(Q);return}draw(t)}
       raf=requestAnimationFrame(step);
     })();
   }
-  $('#replay').addEventListener('click',run);
+  btn.addEventListener('click',function(){if(raf)stop(Q);else run()});
   draw(Q);
-  if(!reduce&&'IntersectionObserver' in window){new IntersectionObserver(function(es,o){if(es[0].isIntersecting){o.disconnect();run()}},{threshold:.55}).observe($('.courses',root))}
+  if(!reduce&&'IntersectionObserver' in window){new IntersectionObserver(function(es,o){if(es[0].isIntersecting){o.disconnect();if(!raf)run()}},{threshold:.55}).observe($('.courses',root))}
+})();
+
+/* sections menu on small screens */
+(function(){
+  var b=$('#menu'),n=$('#nav');
+  function set(o){n.classList.toggle('open',o);b.setAttribute('aria-expanded',o)}
+  b.addEventListener('click',function(){set(!n.classList.contains('open'))});
+  n.addEventListener('click',function(){set(false)});
+  document.addEventListener('keydown',function(e){if(e.key==='Escape'&&n.classList.contains('open')){set(false);b.focus()}});
+  document.addEventListener('click',function(e){if(!n.contains(e.target)&&!b.contains(e.target))set(false)});
 })();
 
 /* ---------- charts ---------- */
@@ -904,11 +964,9 @@ function showTip(target,x,y){
 }
 function hideTip(){tip.classList.remove('on')}
 function bindTip(row,d){
-  row._tip=d;row.tabIndex=0;
+  row._tip=d;row.setAttribute('role','img');
   row.addEventListener('pointermove',function(e){showTip(row,e.clientX,e.clientY)});
   row.addEventListener('pointerleave',hideTip);
-  row.addEventListener('focus',function(){var b=row.getBoundingClientRect();showTip(row,b.left+b.width*.55,b.top+4)});
-  row.addEventListener('blur',hideTip);
 }
 function axis(host,spec){
   var n=Math.round(spec.max/spec.step),a=el('div','axis'),pl=el('div');a.appendChild(el('b'));
