@@ -251,6 +251,46 @@ func deadPID(t *testing.T) int {
 	return c.Process.Pid // reaped: no such process now
 }
 
+// Admission adds up the budgets that the running leases carry in their labels.
+func TestDockerAdmissionByMemoryBudget(t *testing.T) {
+	a := testApp(t, 10)
+	redis := func(mem string) Profile {
+		p, _, err := LoadProfile(write(t, t.TempDir(), "p.json", `{"name":"selftest","services":{"r":{"kind":"redis","memory":"`+mem+`"}}}`), t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	light, heavy := redis("128m"), redis("2g") // budgets 400 and 914 MiB
+	others, _, err := a.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.VMMiB = vmReserveMiB + budgeted(others) + 400 + 914 // room for one of each
+	up := func(p Profile) (*Result, error) {
+		return a.Up(UpOpts{Profile: p, TTL: time.Hour, OwnerPID: os.Getpid()})
+	}
+	l1, err := up(light)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h1, err := up(heavy)
+	if err != nil {
+		t.Fatalf("a heavy lease that fits beside a light one: %v", err)
+	}
+	if l, _ := a.Find(h1.ID); l == nil || l.Weight != 914 {
+		t.Fatalf("the lease must carry its budget: %+v", l)
+	}
+	if _, err := up(light); err == nil || !strings.Contains(err.Error(), "no capacity") || !strings.Contains(err.Error(), "budgeted 400 MiB") {
+		t.Fatalf("a light lease beside a heavy one that took the memory must be refused with the numbers, got %v", err)
+	}
+	a.Down(h1.ID)
+	if _, err := up(light); err != nil {
+		t.Fatalf("the budget of a removed lease must be free again: %v", err)
+	}
+	a.Down(l1.ID)
+}
+
 func TestDockerDebianImageOwner(t *testing.T) {
 	a := testApp(t, 2)
 	if !a.D.ImageExists("postgres:16") {

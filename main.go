@@ -34,7 +34,7 @@ const usageText = `estol (Catalan for a fleet, said es-TOL): isolated Postgres, 
 Common flags: --profile FILE (default: .estol.json, else .agentbed.json, found upwards)
   --context DOCKER_CONTEXT (env ESTOL_CONTEXT) or --host unix://SOCKET (env ESTOL_DOCKER_HOST); neither: docker_host
   of the config file (ESTOL_CONFIG, else ~/.config/estol/config.json or ~/.config/agentbed/config.json), else the current docker context
-Env: ESTOL_MAX (max leases; default: sized from the docker VM memory, at most 12), ESTOL_STATE (lock dir). Exit 125 = estol itself failed.
+Env: ESTOL_MAX (max number of leases; default: as many as the docker VM memory holds, by the memory limits of their services, at most 12), ESTOL_STATE (lock dir). Exit 125 = estol itself failed.
 Every ESTOL_* name is also read, and every variable given to a command is also set, under its old name AGENTBED_*.
 `
 
@@ -87,8 +87,12 @@ func (c *common) app(log io.Writer) (*App, error) {
 		}
 		a.MaxFixed = true
 	} else {
-		// no explicit limit: size it from the docker VM's memory, so ten agents cannot overcommit a small VM
-		a.MaxLeases = defaultMax(a.VMMiB)
+		// no explicit limit: the leases' budgets must fit the docker VM's memory (see refusal), so ten agents cannot
+		// overcommit a small VM
+		a.MaxLeases = maxAutoLeases
+		if a.VMMiB == 0 {
+			a.MaxLeases = 1
+		}
 		a.MaxNote = fmt.Sprintf("; the limit was sized from the docker VM's %d MiB, set ESTOL_MAX to change it", a.VMMiB)
 	}
 	return a, nil
@@ -97,6 +101,7 @@ func (c *common) app(log io.Writer) (*App, error) {
 const (
 	leaseBudgetMiB = 400 // between the measured average (about 250 with ten at once) and the heaviest single lease (about 470)
 	vmReserveMiB   = 600
+	maxAutoLeases  = 12 // without ESTOL_MAX, however much memory there is
 )
 
 // leaseWeightMiB is what one lease of the profile is budgeted: leaseBudgetMiB (measured on a Postgres of 768m and a
@@ -112,16 +117,17 @@ func leaseWeightMiB(p Profile) int {
 	return leaseBudgetMiB
 }
 
-// defaultMax is the lease limit when ESTOL_MAX is not set: what the docker VM's memory can hold, 1 to 12.
+// defaultMax is how many leases of the smallest budget the docker VM's memory holds when ESTOL_MAX is not set, 1 to 12.
 func defaultMax(vmMiB int) int { return defaultMaxFor(vmMiB, leaseBudgetMiB) }
 
+// defaultMaxFor is how many leases of one budget fit when nothing else runs.
 func defaultMaxFor(vmMiB, weightMiB int) int {
 	n := (vmMiB - vmReserveMiB) / weightMiB
 	if n < 1 {
 		return 1
 	}
-	if n > 12 {
-		return 12
+	if n > maxAutoLeases {
+		return maxAutoLeases
 	}
 	return n
 }
@@ -552,14 +558,14 @@ func cmdLs(args []string) int {
 		return fail(err)
 	}
 	tw := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "LEASE\tPROFILE\tSERVICES (host ports)\tPORTS\tAGE\tEXPIRES IN\tOWNER\tSTATE")
+	fmt.Fprintln(tw, "LEASE\tPROFILE\tSERVICES (host ports)\tPORTS\tAGE\tEXPIRES IN\tOWNER\tMIB\tSTATE")
 	now := time.Now()
 	for _, l := range ls {
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\n", l.ID, l.Profile, l.servicePorts(), joinInts(l.Ports),
-			now.Sub(l.Created).Round(time.Second), l.Expires.Sub(now).Round(time.Second), l.OwnerPID, l.state())
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\n", l.ID, l.Profile, l.servicePorts(), joinInts(l.Ports),
+			now.Sub(l.Created).Round(time.Second), l.Expires.Sub(now).Round(time.Second), l.OwnerPID, l.weightText(), l.state())
 	}
 	tw.Flush()
-	fmt.Printf("%d leases (max %d), %d golden builds in progress\n", len(ls), app.MaxLeases, len(builds))
+	fmt.Printf("%s, %d golden builds in progress\n", app.usage(ls), len(builds))
 	return 0
 }
 
@@ -643,7 +649,7 @@ func cmdDoctor(args []string) int {
 	mem := float64(atoi(f[2])) / (1 << 30)
 	fmt.Printf("docker %s on %s: %s CPUs, %.1f GiB memory (%s)\n", f[0], f[3], f[1], mem, app.D.Where())
 	ls, _, _ := app.List()
-	fmt.Printf("leases: %d of max %d\n", len(ls), app.MaxLeases)
+	fmt.Printf("in use: %s\n", app.usage(ls))
 	fmt.Printf("limit by VM memory: %d leases (budget %d MiB each plus %d MiB for the VM; measured on one repo: about 70 to 90 MiB idle, about 250 on average with ten at once and up to about 470 under its heaviest test group)\n",
 		defaultMax(int(mem*1024)), leaseBudgetMiB, vmReserveMiB)
 	if Env("MAX") != "" && app.MaxLeases > defaultMax(int(mem*1024)) {
@@ -654,7 +660,7 @@ func cmdDoctor(args []string) int {
 		for _, sv := range p.Svcs {
 			fmt.Printf("  %-8s %-8s image %-24s %v\n", sv.Name, sv.Kind, sv.Image, map[bool]string{true: "present", false: "MISSING (" + app.D.PullHint(sv.Image) + ")"}[app.D.ImageExists(sv.Image)])
 		}
-		fmt.Printf("  one lease of this profile is budgeted %d MiB: %d leases fit this VM (ESTOL_MAX overrides)\n", leaseWeightMiB(p), defaultMaxFor(int(mem*1024), leaseWeightMiB(p)))
+		fmt.Printf("  one lease of this profile is budgeted %d MiB: %d of them fit this VM when nothing else runs (ESTOL_MAX overrides)\n", leaseWeightMiB(p), defaultMaxFor(int(mem*1024), leaseWeightMiB(p)))
 	} else {
 		fmt.Println("profile:", err)
 	}

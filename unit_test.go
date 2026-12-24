@@ -668,24 +668,24 @@ func TestServiceProfileErrors(t *testing.T) {
 func TestParsePSNewAndOlderLeases(t *testing.T) {
 	line := func(f ...string) string { return strings.Join(f, "|") }
 	v2 := func(name, state, ports, lease, svc string) string {
-		return line(name, "", "", "", "", "", "", "", "", state, ports, lease, svc, "db,mail", "1900000000", "77", "41010,41011", "shop", "1800000000")
+		return line(name, "", "", "", "", "", "", "", "", state, ports, lease, svc, "db,mail", "1900000000", "77", "41010,41011", "shop", "1800000000", "742")
 	}
 	out := strings.Join([]string{
 		strings.Replace(v2("agentbed-aaaa1111-db", "running", "127.0.0.1:41001->3306/tcp", "aaaa1111", "db"), "agentbed-aaaa1111-db||", "agentbed-aaaa1111-db|build|", 1), // inherited role=build
 		v2("agentbed-aaaa1111-mail", "running", "127.0.0.1:41002->1025/tcp, 127.0.0.1:41003->8025/tcp", "aaaa1111", "mail"),
 		// a lease of the version before services: containers pg and redis, the flag only on pg
-		line("agentbed-bbbb2222-pg", "pg", "bbbb2222", "1900000000", "55", "41020", "old", "1800000000", "1", "running", "127.0.0.1:41021->5432/tcp", "", "", "", "", "", "", "", ""),
-		line("agentbed-bbbb2222-redis", "redis", "bbbb2222", "1900000000", "", "", "old", "1800000000", "", "exited", "", "", "", "", "", "", "", "", ""),
-		line("agentbed-build-0123456789ab-pg", "build", "", "1900000000", "", "", "", "", "", "running", "", "", "", "", "", "", "", "", ""),
-		line("agentbed-cccc3333-redis", "redis", "cccc3333", "1900000000", "", "", "old", "1800000000", "", "running", "", "", "", "", "", "", "", "", ""), // only redis left
-		line("agentbed-notours", "", "", "", "", "", "", "", "", "running", "", "", "", "", "", "", "", "", ""),
+		line("agentbed-bbbb2222-pg", "pg", "bbbb2222", "1900000000", "55", "41020", "old", "1800000000", "1", "running", "127.0.0.1:41021->5432/tcp", "", "", "", "", "", "", "", "", ""),
+		line("agentbed-bbbb2222-redis", "redis", "bbbb2222", "1900000000", "", "", "old", "1800000000", "", "exited", "", "", "", "", "", "", "", "", "", ""),
+		line("agentbed-build-0123456789ab-pg", "build", "", "1900000000", "", "", "", "", "", "running", "", "", "", "", "", "", "", "", "", ""),
+		line("agentbed-cccc3333-redis", "redis", "cccc3333", "1900000000", "", "", "old", "1800000000", "", "running", "", "", "", "", "", "", "", "", "", ""), // only redis left
+		line("agentbed-notours", "", "", "", "", "", "", "", "", "running", "", "", "", "", "", "", "", "", "", ""),
 	}, "\n")
 	leases, builds := parsePS(out)
 	if len(leases) != 3 || len(builds) != 1 {
 		t.Fatalf("got %d leases %d builds: %+v", len(leases), len(builds), leases)
 	}
 	a := leases[0]
-	if a.ID != "aaaa1111" || a.Profile != "shop" || a.OwnerPID != 77 || len(a.Ports) != 2 || len(a.Want) != 2 || a.Legacy {
+	if a.ID != "aaaa1111" || a.Profile != "shop" || a.OwnerPID != 77 || len(a.Ports) != 2 || len(a.Want) != 2 || a.Legacy || a.Weight != 742 {
 		t.Fatalf("v2 lease: %+v", a)
 	}
 	if a.Svc["mail"].Ports[1025] != 41002 || a.Svc["mail"].Ports[8025] != 41003 || a.Svc["db"].Ports[3306] != 41001 {
@@ -698,7 +698,7 @@ func TestParsePSNewAndOlderLeases(t *testing.T) {
 		t.Fatalf("hostPorts: %v", got)
 	}
 	b := leases[1]
-	if !b.Legacy || b.ID != "bbbb2222" || len(b.Want) != 2 || b.OwnerPID != 55 || b.Svc["pg"].Ports[5432] != 41021 || b.state() != "redis is exited" {
+	if !b.Legacy || b.ID != "bbbb2222" || len(b.Want) != 2 || b.OwnerPID != 55 || b.Svc["pg"].Ports[5432] != 41021 || b.state() != "redis is exited" || b.Weight != 0 {
 		t.Fatalf("older lease: %+v state %s", b, b.state())
 	}
 	if c := leases[2]; !c.Legacy || c.problem() == "" {
@@ -754,6 +754,67 @@ func TestLeaseWeightScalesWithServiceMemory(t *testing.T) {
 
 // Every profile shipped under examples/ must keep loading, and postgres-redis.json (the older pg_* spelling) must keep
 // becoming the two services pg and redis.
+// The budgets of the running leases count, not only the budget of the new one: two light leases left no room for a heavy
+// one that fitted, and light ones were let in beside heavy ones that had taken the memory.
+func TestAdmissionAddsUpBudgets(t *testing.T) {
+	of := func(w ...int) (ls []Lease) {
+		for _, x := range w {
+			ls = append(ls, Lease{Weight: x})
+		}
+		return
+	}
+	a := &App{VMMiB: 16087, MaxLeases: maxAutoLeases} // 15487 MiB for leases
+	for _, c := range []struct {
+		name    string
+		running []Lease
+		weight  int
+		ok      bool
+	}{
+		{"heavy beside two light", of(400, 400), 7314, true},
+		{"second heavy", of(7314), 7314, true},
+		{"third heavy", of(7314, 7314), 7314, false},
+		{"light beside two heavy", of(7314, 7314), 400, true},
+		{"second light beside two heavy", of(7314, 7314, 400), 400, true},
+		{"third light beside two heavy", of(7314, 7314, 400, 400), 400, false},
+		{"exactly full", of(15087), 400, true},
+		{"one MiB over", of(15088), 400, false},
+		{"alone, larger than the VM", nil, 99999, true},
+		{"beside one larger than the VM", of(99999), 400, false},
+		{"older binary: no weight counts as the smallest", of(15000, 0), 400, false},
+		{"older binaries with room", of(0, 0, 0), 400, true},
+		{"twelve light", of(400, 400, 400, 400, 400, 400, 400, 400, 400, 400, 400, 400), 400, false},
+	} {
+		if why := a.refusal(c.running, c.weight); (why == "") != c.ok {
+			t.Errorf("%s: admitted must be %v, got %q", c.name, c.ok, why)
+		}
+	}
+	if why := a.refusal(of(7314, 7314), 7314); !strings.Contains(why, "7314 MiB") || !strings.Contains(why, "14628 of the 15487 MiB") {
+		t.Errorf("the refusal must give the numbers: %q", why)
+	}
+
+	// ESTOL_MAX counts leases and nothing else; without the VM's memory there is only the count
+	for _, b := range []*App{{VMMiB: 2048, MaxLeases: 3, MaxFixed: true}, {MaxLeases: 3}} {
+		if b.refusal(of(9999, 9999), 9999) != "" || b.refusal(of(1, 1, 1), 1) == "" {
+			t.Errorf("%+v must admit exactly 3 leases of any size", b)
+		}
+	}
+
+	// leases of one profile: as many as before budgets were added up
+	for _, vm := range []int{100, 700, 1959, 2048, 4096, 5900, 16087, 64000} {
+		for _, w := range []int{400, 742, 1142, 7314} {
+			a, n := &App{VMMiB: vm, MaxLeases: maxAutoLeases}, 0
+			var ls []Lease
+			for a.refusal(ls, w) == "" {
+				ls = append(ls, of(w)...)
+				n++
+			}
+			if n != defaultMaxFor(vm, w) {
+				t.Errorf("VM %d MiB, budget %d: %d leases, want %d", vm, w, n, defaultMaxFor(vm, w))
+			}
+		}
+	}
+}
+
 func TestExampleProfilesLoad(t *testing.T) {
 	files, _ := filepath.Glob("examples/*.json")
 	if len(files) < 3 {

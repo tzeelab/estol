@@ -40,13 +40,14 @@ const (
 	vPorts    = "agentbed.v2.ports"    // reserved host ports for the agent's servers
 	vProfile  = "agentbed.v2.profile"
 	vCreated  = "agentbed.v2.created"
+	vWeight   = "agentbed.v2.weight" // MiB the lease is budgeted (leaseWeightMiB); leases of older binaries have none
 )
 
 type App struct {
 	D         Docker
 	State     string
-	MaxLeases int
-	MaxFixed  bool // ESTOL_MAX (or AGENTBED_MAX) was set: the limit does not depend on the profile
+	MaxLeases int  // counts leases, whatever their size; when the limit comes from the VM's memory, admits also adds up their budgets
+	MaxFixed  bool // ESTOL_MAX (or AGENTBED_MAX) was set: only the number of leases counts, not their memory budget
 	VMMiB     int  // memory of the docker VM, 0 when unknown
 	Log       io.Writer
 	Stop      <-chan struct{} // closed when the user interrupts; waits give up and the lease is removed
@@ -93,6 +94,7 @@ type Lease struct {
 	Expires  time.Time
 	OwnerPID int
 	Ports    []int
+	Weight   int      // MiB budgeted, 0 when the lease does not say (made by an older binary)
 	Want     []string // the services the lease was made with
 	Svc      map[string]*SvcState
 	Legacy   bool // made by a version before services: containers pg and redis
@@ -101,7 +103,7 @@ type Lease struct {
 var portMapRe = regexp.MustCompile(`127\.0\.0\.1:(\d+)->(\d+)/tcp`)
 
 const psFmt = `{{.Names}}|{{.Label "agentbed.role"}}|{{.Label "agentbed.lease"}}|{{.Label "agentbed.expires"}}|{{.Label "agentbed.owner"}}|{{.Label "agentbed.ports"}}|{{.Label "agentbed.profile"}}|{{.Label "agentbed.created"}}|{{.Label "agentbed.redis"}}|{{.State}}|{{.Ports}}|` +
-	`{{.Label "agentbed.v2.lease"}}|{{.Label "agentbed.v2.service"}}|{{.Label "agentbed.v2.services"}}|{{.Label "agentbed.v2.expires"}}|{{.Label "agentbed.v2.owner"}}|{{.Label "agentbed.v2.ports"}}|{{.Label "agentbed.v2.profile"}}|{{.Label "agentbed.v2.created"}}`
+	`{{.Label "agentbed.v2.lease"}}|{{.Label "agentbed.v2.service"}}|{{.Label "agentbed.v2.services"}}|{{.Label "agentbed.v2.expires"}}|{{.Label "agentbed.v2.owner"}}|{{.Label "agentbed.v2.ports"}}|{{.Label "agentbed.v2.profile"}}|{{.Label "agentbed.v2.created"}}|{{.Label "agentbed.v2.weight"}}`
 
 func atoi(s string) int { n, _ := strconv.Atoi(s); return n }
 
@@ -137,7 +139,7 @@ func parsePS(out string) (leases []Lease, builds []Lease) {
 	m := map[string]*Lease{}
 	for _, line := range strings.Split(out, "\n") {
 		f := strings.Split(line, "|")
-		if len(f) != 19 || !strings.HasPrefix(f[0], "agentbed-") {
+		if len(f) != 20 || !strings.HasPrefix(f[0], "agentbed-") {
 			continue
 		}
 		name, role := f[0], f[1]
@@ -182,6 +184,9 @@ func parsePS(out string) (leases []Lease, builds []Lease) {
 		}
 		if len(l.Ports) == 0 {
 			l.Ports = splitInts(ports)
+		}
+		if l.Weight == 0 {
+			l.Weight = atoi(f[19])
 		}
 		if len(l.Want) == 0 && services != "" {
 			l.Want = strings.Split(services, ",")
@@ -272,6 +277,14 @@ func (l Lease) state() string {
 		return p
 	}
 	return "running"
+}
+
+// weightText is the budget of the lease in MiB, "-" when it does not say.
+func (l Lease) weightText() string {
+	if l.Weight == 0 {
+		return "-"
+	}
+	return strconv.Itoa(l.Weight)
 }
 
 // shouldReap decides whether a lease is dead. Pure, so it is unit tested.
@@ -459,13 +472,43 @@ func freshID(leases []Lease, gen func() string) (string, error) {
 	return "", fmt.Errorf("no unused lease id after 100 draws")
 }
 
-// limit is how many leases may exist when `p` asks for one more: ESTOL_MAX if set, else what the VM's memory holds
-// at the memory this profile's services may use.
-func (a *App) limit(p Profile) int {
-	if a.MaxFixed || a.VMMiB == 0 {
-		return a.MaxLeases
+// byMemory says whether leases are admitted by their memory budgets: not when ESTOL_MAX fixes their number, and not when
+// the VM's memory is unknown.
+func (a *App) byMemory() bool { return !a.MaxFixed && a.VMMiB > 0 }
+
+// budgeted is the sum of the budgets of the leases. One that does not say its own (an older binary made it) counts as
+// the smallest budget there is.
+func budgeted(leases []Lease) int {
+	sum := 0
+	for _, l := range leases {
+		if l.Weight > 0 {
+			sum += l.Weight
+		} else {
+			sum += leaseBudgetMiB
+		}
 	}
-	return defaultMaxFor(a.VMMiB, leaseWeightMiB(p))
+	return sum
+}
+
+// refusal says why a lease of `weight` MiB may not start beside `leases`, "" when it may. A lease that is alone always
+// may, also when its budget is more than the VM has: otherwise its profile could never run.
+func (a *App) refusal(leases []Lease, weight int) string {
+	if len(leases) >= a.MaxLeases {
+		return fmt.Sprintf("%d of %d leases in use", len(leases), a.MaxLeases)
+	}
+	if held, total := budgeted(leases), a.VMMiB-vmReserveMiB; a.byMemory() && len(leases) > 0 && held+weight > total {
+		return fmt.Sprintf("a lease of this profile is budgeted %d MiB, and the %d running hold %d of the %d MiB there are", weight, len(leases), held, max(total, 0))
+	}
+	return ""
+}
+
+// usage is the "2 leases (max 12), 800 of 5300 MiB budgeted" text of ls and doctor.
+func (a *App) usage(leases []Lease) string {
+	s := fmt.Sprintf("%d leases (max %d)", len(leases), a.MaxLeases)
+	if a.byMemory() {
+		s += fmt.Sprintf(", %d of %d MiB budgeted", budgeted(leases), max(a.VMMiB-vmReserveMiB, 0))
+	}
+	return s
 }
 
 // checkImages fails, naming every image at once, when a service's image is not in the daemon. Leases never pull: that
@@ -555,7 +598,7 @@ func (a *App) Up(o UpOpts) (*Result, error) {
 		}
 	}()
 	deadline := time.Now().Add(o.Wait)
-	limit := a.limit(p)
+	weight := leaseWeightMiB(p)
 	var leases []Lease
 	for {
 		a.Reap(time.Now()) // every pass: a waiter frees what died or expired while it waited
@@ -563,14 +606,15 @@ func (a *App) Up(o UpOpts) (*Result, error) {
 		if err != nil {
 			return nil, err
 		}
-		if len(leases) < limit {
+		why := a.refusal(leases, weight)
+		if why == "" {
 			break
 		}
 		if a.stopped() {
 			return nil, errInterrupted
 		}
 		if time.Now().After(deadline) {
-			return nil, fmt.Errorf("no capacity: %d of %d leases in use (estol ls shows who holds them; wait with --wait, or estol gc)%s", len(leases), limit, a.MaxNote)
+			return nil, fmt.Errorf("no capacity: %s (estol ls shows who holds them; wait with --wait, or estol gc)%s", why, a.MaxNote)
 		}
 		lk.Unlock()
 		time.Sleep(2 * time.Second)
@@ -619,7 +663,7 @@ func (a *App) Up(o UpOpts) (*Result, error) {
 	for _, s := range p.Svcs {
 		labels := []string{vLease + "=" + id, vService + "=" + s.Name, vServices + "=" + strings.Join(names, ","), vProfile + "=" + p.Name,
 			vCreated + "=" + strconv.FormatInt(now.Unix(), 10), vExpires + "=" + strconv.FormatInt(now.Add(o.TTL).Unix(), 10),
-			vOwner + "=" + strconv.Itoa(o.OwnerPID), vPorts + "=" + joinInts(ports)}
+			vOwner + "=" + strconv.Itoa(o.OwnerPID), vPorts + "=" + joinInts(ports), vWeight + "=" + strconv.Itoa(weight)}
 		if _, err := a.D.Run(120*time.Second, runArgs(s, svcContainer(id, s.Name), golden[s.Name], owners[s.Name], labels, extra[s.Name])...); err != nil {
 			a.Down(id)
 			return nil, wrapErr(err, "service %s", s.Name)

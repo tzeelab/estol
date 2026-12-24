@@ -1,6 +1,6 @@
 # estol: running an existing compose file (proposal)
 
-**Status: proposal. Nothing here is built.** The mechanisms marked "checked" were tried with throwaway scripts on 2026-12-24; see [What was checked](#what-was-checked).
+**Status: proposal. Only step 0 is built.** The mechanisms marked "checked" were tried with throwaway scripts on 2026-12-24; see [What was checked](#what-was-checked).
 
 ## Summary
 
@@ -153,7 +153,7 @@ A harness that calls `docker compose exec db ...` finds its lease with `"COMPOSE
 
 ## Steps
 
-0. **Before compose:** admission by weight. Today the limit is computed from the new lease alone and running leases are only counted, so a heavy profile next to a light one is both wrongly refused and wrongly admitted. Compose leases are heavy and would hit this at once. Each lease gets a label `agentbed.v2.weight`; a new one is admitted when the sum fits.
+0. **Before compose (built):** admission by weight. The limit was computed from the new lease alone and running leases were only counted, so a heavy profile next to a light one was both wrongly refused and wrongly admitted. Compose leases are heavy and would hit this at once. Each lease now has a label `agentbed.v2.weight`; a new one is admitted when the sum fits.
 1. **Compose without golden images**, with `after_ready`. This alone replaces a queue: three MySQL 8.0 servers, Redis and a job were ready in 13.3 s from nothing. Against test runs of many minutes that is small.
 2. **`snapshot` for compose services.** The same stack was ready in 4.2 s with two leases starting at once. Worth it when migrations are slow or runs are short.
 3. If asked for: `estol init --compose FILE` to write a first profile.

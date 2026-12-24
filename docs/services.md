@@ -99,7 +99,7 @@ Every path an image declares as `VOLUME` gets a tmpfs unless the profile or the 
 
 ## Containers, labels, limits
 
-Every container of a lease is named `agentbed-<id>-<service>` (`<id>` is 8 hex characters) and carries the labels `agentbed.v2.lease`, `.service`, `.services` (every service name of the lease), `.profile`, `.created`, `.expires` (unix seconds), `.owner` (pid of the `estol run` process, 0 for `up`) and `.ports`, and `agentbed.role=svc`. The last one overrides the `agentbed.role=build` that a golden image inherits from its build container.
+Every container of a lease is named `agentbed-<id>-<service>` (`<id>` is 8 hex characters) and carries the labels `agentbed.v2.lease`, `.service`, `.services` (every service name of the lease), `.profile`, `.created`, `.expires` (unix seconds), `.owner` (pid of the `estol run` process, 0 for `up`), `.ports` and `.weight` (the memory budget in MiB), and `agentbed.role=svc`. The last one overrides the `agentbed.role=build` that a golden image inherits from its build container.
 
 The reaper treats a lease as dead when its TTL has passed and its owner process is gone or absent, when its owner process is gone, or when a service named in `.services` has no container or is not running. The last two apply only after a 2-minute guard for young leases. The reason names the service ("its mail is exited"). A live owner keeps a lease past its TTL for at most one more day.
 
@@ -107,7 +107,7 @@ Leases made by the earliest versions of the tool, before services existed (conta
 
 Containers start one after another under the admission lock. Then readiness is awaited for all services at once and the first failure stops the others. The probe is `pg_isready` for postgres, the TCP login above for mysql, `ready_cmd` (run with `docker exec`, ready when it exits 0) if the generic service has one, else a TCP connection to `ready_port` (or the first port) that is not dropped at once. It runs every 50 ms for the first second, every 250 ms until 5 s, then every 500 ms. Leases use `docker run --pull never`: missing images are reported together, with the pull command for the chosen daemon, before anything starts. The error of a service that does not start names the service and its container, says whether it was OOM-killed and with which exit code, and shows the last 15 log lines.
 
-The lease limit without `ESTOL_MAX` (or the old `AGENTBED_MAX`) is `(VM MiB - 600) / weight`, between 1 and 12. The weight is 400 MiB for Postgres 768m + Redis 128m (896 MiB of memory limits), scaled up with the sum of the profile's service memory limits, and never below 400. `doctor` prints the resulting limit for the connected VM and the profile; `check` prints the weight.
+Without `ESTOL_MAX` (or the old `AGENTBED_MAX`) a lease starts when its weight and the weights of the running leases, of any profile, fit in `VM MiB - 600`, and at most 12 leases run. A lease that would be alone always starts. The weight is 400 MiB for Postgres 768m + Redis 128m (896 MiB of memory limits), scaled up with the sum of the profile's service memory limits, and never below 400. `doctor` prints how many leases of the profile fit the connected VM when nothing else runs; `check` prints the weight, and `ls` the weight of every lease and how much of the memory is taken. With `ESTOL_MAX` only the number of leases counts.
 
 ## Measured: one lease of each kind
 
