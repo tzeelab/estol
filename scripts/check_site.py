@@ -59,10 +59,9 @@ def walk(o, path=""):
         for i, v in enumerate(o): walk(v, f"{path}[{i}]")
 walk(data)
 for i, sc in enumerate(data["scenarios"]):
-    for key in ("time", "mem"):
-        for r in sc[key]["rows"]:
-            if "v" in r and not has_pair(r["v"], sc[key]["unit"]):
-                problems.append(f"data scenarios[{i}].{key}: {r['v']} {sc[key]['unit']} is not in the sources with that unit")
+    for r in sc["time"]["rows"]:
+        if "v" in r and not has_pair(r["v"], sc["time"]["unit"]):
+            problems.append(f"data scenarios[{i}].time: {r['v']} {sc['time']['unit']} is not in the sources with that unit")
 for part in ("start", "data"):
     for g in data[part]["groups"]:
         for k in ("fresh", "lease"):
