@@ -851,6 +851,14 @@ func TestDockerGenericSnapshotSeedAndReset(t *testing.T) {
 	}
 	port := r.Env["ESTOL_KV_PORT"]
 	oldID, _ := a.D.Run(15*time.Second, "inspect", "-f", "{{.Id}}", kv)
+	labels := func() string {
+		out, err := a.D.Run(15*time.Second, "inspect", "-f", "{{json .Config.Labels}}", kv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	oldLabels := labels()
 
 	// the test changes its data; reset puts the golden data back, on the same host port, in the same lease
 	if _, err := a.D.Run(30*time.Second, "exec", kv, "redis-cli", "set", "k", "changed"); err != nil {
@@ -868,6 +876,9 @@ func TestDockerGenericSnapshotSeedAndReset(t *testing.T) {
 	}
 	if id, _ := a.D.Run(15*time.Second, "inspect", "-f", "{{.Id}}", kv); id == oldID {
 		t.Error("reset must make a new container")
+	}
+	if got := labels(); got != oldLabels { // among them the memory budget: without it the lease counts as a small one
+		t.Errorf("reset must keep every label of the container:\n%s\nwas\n%s", got, oldLabels)
 	}
 	l, _ := a.Find(r.ID)
 	if l == nil || l.Svc["kv"] == nil || strconv.Itoa(l.Svc["kv"].Ports[6379]) != port {

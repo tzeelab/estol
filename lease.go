@@ -279,6 +279,18 @@ func (l Lease) state() string {
 	return "running"
 }
 
+// labels are the labels of the container of service svc: everything parsePS reads back. Up and Reset both use them, so a
+// reset container says the same about its lease as the one it replaces.
+func (l Lease) labels(svc string) []string {
+	out := []string{vLease + "=" + l.ID, vService + "=" + svc, vServices + "=" + strings.Join(l.Want, ","), vProfile + "=" + l.Profile,
+		vCreated + "=" + strconv.FormatInt(l.Created.Unix(), 10), vExpires + "=" + strconv.FormatInt(l.Expires.Unix(), 10),
+		vOwner + "=" + strconv.Itoa(l.OwnerPID), vPorts + "=" + joinInts(l.Ports)}
+	if l.Weight > 0 { // a lease of an older binary has none
+		out = append(out, vWeight+"="+strconv.Itoa(l.Weight))
+	}
+	return out
+}
+
 // weightText is the budget of the lease in MiB, "-" when it does not say.
 func (l Lease) weightText() string {
 	if l.Weight == 0 {
@@ -480,15 +492,12 @@ func (a *App) Reset(p Profile, repo, id string, names []string) ([]string, error
 	hp := map[string]map[int]int{}
 	var done []string
 	for _, s := range todo {
-		labels := []string{vLease + "=" + id, vService + "=" + s.Name, vServices + "=" + strings.Join(l.Want, ","), vProfile + "=" + l.Profile,
-			vCreated + "=" + strconv.FormatInt(l.Created.Unix(), 10), vExpires + "=" + strconv.FormatInt(l.Expires.Unix(), 10),
-			vOwner + "=" + strconv.Itoa(l.OwnerPID), vPorts + "=" + joinInts(l.Ports)}
 		name := svcContainer(id, s.Name)
 		d := a.cleanup() // an interrupt between the removal and the start would leave the lease with a container missing
 		if _, err := d.Run(120*time.Second, "rm", "-f", "-v", name); err != nil {
 			return done, wrapErr(err, "service %s", s.Name)
 		}
-		if _, err := d.Run(120*time.Second, runArgs(s, name, golden[s.Name], owners[s.Name], labels, extra[s.Name])...); err != nil {
+		if _, err := d.Run(120*time.Second, runArgs(s, name, golden[s.Name], owners[s.Name], l.labels(s.Name), extra[s.Name])...); err != nil {
 			return done, wrapErr(err, "service %s (its container is gone; its host ports %v may have been taken meanwhile: down and up)", s.Name, s.pin)
 		}
 		hp[s.Name] = s.pin
@@ -826,11 +835,9 @@ func (a *App) Up(o UpOpts) (*Result, error) {
 	for i, s := range p.Svcs {
 		names[i] = s.Name
 	}
+	lease := Lease{ID: id, Profile: p.Name, Created: now, Expires: now.Add(o.TTL), OwnerPID: o.OwnerPID, Ports: ports, Weight: weight, Want: names}
 	for _, s := range p.Svcs {
-		labels := []string{vLease + "=" + id, vService + "=" + s.Name, vServices + "=" + strings.Join(names, ","), vProfile + "=" + p.Name,
-			vCreated + "=" + strconv.FormatInt(now.Unix(), 10), vExpires + "=" + strconv.FormatInt(now.Add(o.TTL).Unix(), 10),
-			vOwner + "=" + strconv.Itoa(o.OwnerPID), vPorts + "=" + joinInts(ports), vWeight + "=" + strconv.Itoa(weight)}
-		if _, err := a.D.Run(120*time.Second, runArgs(s, svcContainer(id, s.Name), golden[s.Name], owners[s.Name], labels, extra[s.Name])...); err != nil {
+		if _, err := a.D.Run(120*time.Second, runArgs(s, svcContainer(id, s.Name), golden[s.Name], owners[s.Name], lease.labels(s.Name), extra[s.Name])...); err != nil {
 			a.Down(id)
 			return nil, wrapErr(err, "service %s", s.Name)
 		}

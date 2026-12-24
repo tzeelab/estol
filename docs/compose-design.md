@@ -125,7 +125,7 @@ estol cannot detect this problem in general. The documentation has to name the u
 
 ## Golden images (step 2)
 
-This reuses the scheme of the `generic-snapshot` branch and needs it merged first. Nothing in it knows about MySQL:
+This reuses the scheme of generic services with a [`snapshot`](services.md#generic-services-with-a-snapshot). Nothing in it knows about MySQL:
 
 1. start the snapshot services and their dependencies as a build project, on named volumes, with their own entrypoint;
 2. run `migrate` on the host against them;
