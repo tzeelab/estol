@@ -25,6 +25,7 @@ estol run -- go test ./...
 - **Ready in about half a second.** Postgres and MySQL start with your migrations already applied.
 - **Gone afterwards.** The containers are removed when the command ends, fails or is interrupted.
 - **Works from outside your tests.** Any language, any command. Addresses arrive as environment variables.
+- **Runs your compose file too.** Every run gets [its own copy of the stack](#already-have-a-compose-file), without changes to the file.
 
 It is one Go binary that uses your existing Docker. There is no daemon and no account.
 
@@ -146,9 +147,44 @@ If an agent is killed, a later `estol run` removes what it left behind, once tha
 
 **3. Run your tests** with `estol run -- <your test command>`. Tests that hard-code a host or a port have to read it from the environment instead.
 
-**Already have a compose file for your tests?** Point the profile at it instead of listing the services: see [docs/compose.md](docs/compose.md).
-
 Every field and placeholder is in [docs/profile.md](docs/profile.md). More profiles, including MySQL and Kafka, are in [`examples/`](examples).
+
+### Already have a compose file?
+
+Point the profile at it instead of listing the services. This is [`examples/compose/`](examples/compose):
+
+```json
+{
+  "name": "compose-example",
+  "compose": {
+    "files": ["docker-compose.test.yml"],
+    "services": {
+      "db": {},
+      "cache": {"memory": "128m"},
+      "seed": {"service": "seed-cache", "memory": "64m", "once": true}
+    }
+  },
+  "env": {
+    "DATABASE_URL": "postgres://shop:shop@{db_addr}/shop?sslmode=disable",
+    "REDIS_ADDR": "{cache_addr}"
+  }
+}
+```
+
+Each run gets its own containers, network, volumes and ports. The file is not changed, so `docker compose up` still works. Two things to know:
+
+- Every service needs a memory limit, in the compose file or in the profile.
+- These services start from nothing in every run. Only services listed in the profile itself get a golden image.
+
+What estol changes, what it refuses and what was tested is in [docs/compose.md](docs/compose.md).
+
+### Need more than a schema?
+
+| You want | Use |
+|---|---|
+| MongoDB, Elasticsearch or Redis to start with data in it | [`snapshot`](docs/services.md#generic-services-with-a-snapshot): load the data once, and every run starts from a copy |
+| Clean databases again, without a new lease | `estol reset ID`: same ports, data back to the golden image |
+| Set-up steps in every run, such as creating buckets | [`after_ready`](docs/compose.md#after_ready): if a step fails, your command does not start |
 
 ## Tell your agents
 
@@ -194,7 +230,7 @@ More in [docs/usage.md](docs/usage.md#security). To report a vulnerability, see 
 | Docker Desktop, OrbStack, Intel Macs, rootless Docker, WSL2 | Untested |
 | Windows | Not supported |
 
-Postgres 16 and MySQL 8.4 are the tested database versions.
+Tested database versions: Postgres 16 and MySQL 8.4, and through a compose file Postgres 16 and MySQL 8.0.
 
 ## Documentation
 

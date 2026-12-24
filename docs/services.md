@@ -207,7 +207,7 @@ With `memory: 1g` (the value of the MongoDB profile above; the default of a gene
 ## Limits
 
 - MariaDB and other MySQL-compatible images, MySQL 8.0 and 9, and Postgres 18 images (another data directory layout) are untested. The `loose-` prefix on some MySQL defaults makes a server that lacks the option (before 8.0.30) ignore it instead of stopping; MySQL 8.0 is still untested, so do not rely on it.
-- A generic service has a snapshot only when the profile gives `snapshot`; without it MongoDB, ClickHouse, Kafka and the like start empty and the tests create their topics, indexes and documents. Snapshots were run against MongoDB 7 and Elasticsearch 8.17 (and Redis in the Docker test); other images are untested. There is no hook that runs inside a lease after its service is ready: seeding happens in the golden build, and `reset` puts that data back.
+- A generic service has a snapshot only when the profile gives `snapshot`; without it MongoDB, ClickHouse, Kafka and the like start empty and the tests create their topics, indexes and documents. Snapshots were run against MongoDB 7 and Elasticsearch 8.17 (and Redis in the Docker test); other images are untested. Seeding with `migrate` happens in the golden build, and `reset` puts that data back. For steps that have to run in every lease after its services are ready, use [`after_ready`](compose.md#after_ready).
 - No ordering between services, and no services shared between leases.
 - Per-service tuning goes only through `args` (SQL kinds) and `env`, `command` and `tmpfs` (generic).
 - `estol check` does not start containers: it checks the profile and prints sample values, not whether an image starts.
