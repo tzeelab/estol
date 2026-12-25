@@ -10,7 +10,7 @@ N=${1:-5}; HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/daemon.sh"
 tmp=$(mktemp -d) || exit 2; trap 'rm -rf "$tmp"' EXIT
 now() { perl -MTime::HiRes=time -e 'printf "%.6f\n", time'; }  # not python: its start-up time would sit inside every interval
-med() { sort -n | awk '{a[NR]=$1} END {printf "n=%d min=%.2f median=%.2f max=%.2f", NR, a[1], a[int((NR+1)/2)], a[NR]}'; }
+med() { sort -n | awk '{a[NR]=$1} END {m = (NR % 2) ? a[(NR+1)/2] : (a[NR/2] + a[NR/2+1]) / 2; printf "n=%d min=%.2f median=%.2f max=%.2f", NR, a[1], m, a[NR]}'; }
 repo=$tmp/repo; mkdir -p $repo/testdata; cp "$HERE/../testdata/init.sql" "$HERE/../testdata/mysql_init.sql" $repo/testdata/
 echo "$(now)" > $repo/testdata/nonce   # a golden key of its own every run, so the build is timed
 git -C $repo init -q

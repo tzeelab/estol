@@ -7,7 +7,7 @@ set -u
 N=${1:-5}; HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/daemon.sh"
 now() { perl -MTime::HiRes=time -e 'printf "%.6f\n", time'; }  # not python: its start-up time would sit inside every interval
-med() { sort -n | awk '{a[NR]=$1} END {printf "n=%d min=%.2f median=%.2f max=%.2f", NR, a[1], a[int((NR+1)/2)], a[NR]}'; }
+med() { sort -n | awk '{a[NR]=$1} END {m = (NR % 2) ? a[(NR+1)/2] : (a[NR/2] + a[NR/2+1]) / 2; printf "n=%d min=%.2f median=%.2f max=%.2f", NR, a[1], m, a[NR]}'; }
 tmp=$(mktemp -d) || exit 2; trap 'docker rm -fv estol-fresh >/dev/null 2>&1; rm -rf "$tmp"' EXIT
 echo "# $(date -u +%FT%TZ) fresh container to ready, serial n=$N; daemon ${ESTOL_DOCKER_HOST:-current context}"
 probe() { # name, then the readiness command

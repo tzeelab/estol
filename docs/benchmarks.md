@@ -17,8 +17,10 @@ Every number below was produced by a script. The table says which one, and wheth
 | Repeating a race, pgbench in a lease | `bench/race.sh`, `bench/tps.sh` | yes (needs `postgres:16-alpine` and `examples/race`) |
 | Warm leases: claim against cold start, memory held | `bench/pool_bench.sh` | yes (needs the images of the four services and `examples/kafka.json`) |
 | Warm leases held for one hour | private sampler, not shipped | no |
+| Warm leases with data loaded: MongoDB, Elasticsearch | `bench/services_seed.sh`, `bench/services_snapshot.sh` (`POOL=0` leaves the claim arm out) | yes (needs `mongo:7` and the Elasticsearch 8.17 image) |
+| Warm leases with data loaded: the SQL service | private harness, not shipped | no |
 
-`scale.sh` and `lease_bench.sh` were edited after the runs below: the wording of their summary lines changed, not what they measure. Intervals are timed with `perl` `Time::HiRes`, because the start-up of python (0.115 s on the test machine) would sit inside every interval.
+`scale.sh` and `lease_bench.sh` were edited after the runs below: the wording of their summary lines changed, not what they measure. The median helper of `fresh_baseline.sh`, `lease_bench.sh`, `services_baseline.sh`, `services_bench.sh`, `services_seed.sh` and `services_snapshot.sh` was changed later to take the mean of the two middle values for an even number of runs (it took the lower one); every figure from them below has an odd n, so none changes. Intervals are timed with `perl` `Time::HiRes`, because the start-up of python (0.115 s on the test machine) would sit inside every interval.
 
 ## Comparison with the usual ways
 
@@ -213,7 +215,7 @@ Source: `bench/restart.sh`, run once (n=1) on 2026-12-21 against a dedicated col
 
 Source: `bench/pool_bench.sh 5`, run on 2026-12-25 on the dedicated VM (docker 29.5.2, Ubuntu 24.04.4, 4 CPUs, 5.8 GiB), n=5 per service, each warm lease waiting 125 s before it was claimed. Script yes. The binary was the one of the commit that adds the pool. What the pool is: [pool.md](pool.md).
 
-Both arms time `estol up --json` and then the wait until the first write is accepted (a row in Postgres and MySQL, a document in Elasticsearch, a record in Kafka); the index or topic is made before that write and is not timed. The cold arm and the claim arm use two state directories, so the cold arm cannot take a warm lease, and the cold arm ran while the warm leases of its batch aged. Medians, with the range in brackets, in seconds:
+Kafka and Elasticsearch start empty here and Postgres and MySQL with a tiny schema; for runs with data loaded, see [below](#with-data-loaded-schema-and-fixtures). Both arms time `estol up --json` and then the wait until the first write is accepted (a row in Postgres and MySQL, a document in Elasticsearch, a record in Kafka); the index or topic is made before that write and is not timed. The cold arm and the claim arm use two state directories, so the cold arm cannot take a warm lease, and the cold arm ran while the warm leases of its batch aged. Medians, with the range in brackets, in seconds:
 
 | service | cold start, up + first write | claim, up + first write | claim / cold | of that, `estol up` of the claim | making one warm lease (`pool fill`) | paused warm lease: docker stats | budget in `estol ls` |
 |---|---|---|---|---|---|---|---|
@@ -231,6 +233,41 @@ How much the Postgres claim saves moves with the load of the host. In this run t
 The memory column is the sum of `docker stats` of the paused containers of one warm lease, read when the youngest of its batch was 125 s old: it counts the tmpfs of the data directory and the processes, not the page cache. A warm lease of Elasticsearch holds about all of the 685 MiB estol budgets for it (one of the five read 691 MiB, above it), a warm lease of MySQL or Kafka about three fifths, Postgres about a sixth.
 
 A separate hold of one hour, with two warm leases each of MySQL, Kafka and Elasticsearch (a private sampler that reads the VM's own memory counters, not shipped, so not reproducible from this repository), found no growth in what they held (0.0 MiB change per lease over 13 samples) and gave 237, 289 and 684 MiB per warm lease, within 3% of the docker stats figures above. Six claims after that hour took 0.18 to 0.34 s for `estol up`; the Kafka of that sampler used a `ready_port` check, not the `ready_cmd` of `examples/kafka.json`.
+
+### With data loaded: schema and fixtures
+
+The table above starts Kafka and Elasticsearch empty and Postgres and MySQL with a tiny schema, so it measures the start of a service. A test run that needs data pays for the data as well. A warm lease is made from the same golden image as any lease, so what `migrate` or `init_sql_files` put into it is already there. This section compares three ways to have the data in a lease:
+
+- **Load in every run**: `estol up` of an empty lease, then the load. The two times of each round are added up, from the rounds the script prints.
+- **Snapshot**: `estol up` of a profile with `snapshot` and `migrate`. The golden image, built once, holds the loaded data directory.
+- **Claim**: `estol pool fill`, the warm lease waits 125 s, then `estol up` takes it.
+
+Source: `bench/services_seed.sh 5` for the load, `bench/services_snapshot.sh 5` for the other two, run one after the other for each row on 2026-12-25, on the same VM. The binary was built from the Go sources of commit 86043f6; its version string ends in `+dirty` because the bench script was edited at the time, and no Go file differed. The commands, one pair per row: `SVCS=mongo SCALE=1 MONGO_MEM_MIB=1024` (400000 documents), `SVCS=mongo SCALE=5 MONGO_MEM_MIB=2048` (2000000), `SVCS=es SCALE=1 ES_MEM_MIB=1536` (25000), `SVCS=es SCALE=20 ES_MEM_MIB=3072` (500000), with `POOL_BATCH=1` added for the snapshot script (one warm lease at a time). n=5 per cell and one warm-up round that is not counted. The data is the one of the two scripts (MongoDB: 20 collections with 3 indexes each; Elasticsearch: 5 indexes with a mapping, loaded by one `_bulk` client); its sizes are chosen there, not taken from a real suite. Seconds until `estol up` returns with the data in the lease, median [min-max]:
+
+| data | load in every run | snapshot, `estol up` | claim | making a warm lease (`pool fill`) | paused warm lease holds | its budget in `estol ls` |
+|---|---|---|---|---|---|---|
+| MongoDB 7, 400000 documents | 2.73 [2.71-2.75] | 0.90 [0.90-0.91] | 0.39 [0.33-0.84] | 1.14 [1.02-1.69] | 397 MiB | 457 MiB |
+| MongoDB 7, 2000000 documents | 11.19 [10.55-11.49] | 1.03 [1.01-1.11] | 0.35 [0.33-0.37] | 1.29 [1.15-1.30] | 515 MiB | 914 MiB |
+| Elasticsearch 8.17, 25000 documents | 9.63 [8.77-10.14] | 7.68 [6.33-7.96] | 0.20 [0.17-0.24] | 6.30 [6.19-6.84] | 679 MiB | 685 MiB |
+| Elasticsearch 8.17, 500000 documents | 12.27 [12.22-13.44] | 6.17 [6.13-6.24] | 0.23 [0.22-0.24] | 6.32 [6.29-6.35] | 712 MiB | 1371 MiB |
+
+A count of the documents of the first collection or index followed every `estol up` of the snapshot and claim columns, the warm-ups included, and after every `estol reset` of the snapshot script: no count was wrong, and all 24 claims returned a warm lease. The count is not in the table; it added 0.14 to 0.34 s (medians of the per-round differences: 0.22 and 0.27 s after the MongoDB snapshot `up`, 0.34 and 0.31 s after the MongoDB claims, 0.14 to 0.17 s for Elasticsearch in both). The memory is `docker stats` of the paused containers at least 125 s after the lease was made, its range over the five leases at most 12 MiB wide.
+
+- **A snapshot removes the load, a claim moves the start out of the run**: MongoDB starts in under a second, so the load is most of its cost and the snapshot already removes it (11.19 to 1.03 s with 2000000 documents); a claim takes off another 0.5 to 0.7 s, which `pool fill` spent earlier (1.1 to 1.3 s). Elasticsearch needs six to eight seconds to start with or without data, so the snapshot saves only the load (9.63 to 7.68 s with 25000 documents, 12.27 to 6.17 s with 500000) and the claim is where the time goes: 0.20 and 0.23 s, paid for by 6.3 s of `pool fill` beforehand. The start of an empty Elasticsearch lease took 7.70 and 6.08 s (medians of the seed runs of the two Elasticsearch rows).
+- **Cost**: a paused warm lease of Elasticsearch holds 679 to 712 MiB while it waits, one of MongoDB 397 to 515 MiB. For the two large sets the budget in `estol ls`, the weight estol gives the lease from the memory limit of the service, is above what the lease holds (914 and 1371 MiB). The hour-long hold above found no growth in the memory of leases without data; leases with data were not held that long.
+- **Not interleaved, host not quiet**: the columns of a row were measured one after the other. The 1-minute load average of the host at the start of the eight runs was 1.4 to 19.2; the Elasticsearch 25000 snapshot and claim run started at 19.2, and its snapshot `up` ranged from 6.33 to 7.96 s. Compare the columns of one row. A first run of the same four rows earlier that day (two warm leases at a time for the two small rows, a load average of 5.0 to 10.7 at the start of its runs) gave the same order: the load arm 2.73 (3.47), 11.19 (12.64), 9.63 (8.71) and 12.27 s (14.28), the claim 0.39 (0.37), 0.35 (0.42), 0.20 (0.26) and 0.23 s (0.32); the first-run figure is in parentheses. The day before (v0.2.0), [services.md](services.md) measured the load and snapshot columns for the same data: its cells differ from these by up to 2.4 s in the load column (13.58 s for 2000000 MongoDB documents) and by up to 0.5 s in the snapshot column.
+- **Load arm**: it starts one of estol's own leases (data directory in tmpfs, with the `command`, env and `memory` of the profile), so it does not include what a plain `docker run` would add or save.
+
+SQL, a private service: one Go service with 59 migrations (76 tables in 9 schemas: everything outside `pg_catalog` and `information_schema`), Postgres and Redis. The same three arms (the golden image column is the snapshot), with the service's own migrate binary built beforehand for the load arm, n=5 and a warm-up that is not counted, six warm leases made at once (the first claim is the warm-up), a quiet host (load average 1.8 at the start of the wait). The harness is private and not in this repository, so this row cannot be reproduced from it. The second row includes one query that counts the tables, which every arm runs and which costs 0.16 s (golden image 0.63 against 0.47 s, claim 0.37 against 0.21 s):
+
+| | load in every run | golden image, `estol up` | claim |
+|---|---|---|---|
+| `estol up` alone | 0.46 [0.45-0.48] (empty Postgres and Redis; the migrate binary then took 0.23 [0.22-0.25]) | 0.47 [0.46-0.48] | 0.21 [0.20-0.21] |
+| up and the count of the tables | 0.86 [0.84-0.87] | 0.63 [0.62-0.64] | 0.37 [0.36-0.38] |
+
+The golden image saves what the migrations cost (0.23 s; restoring the migrated data directory took the same time as starting an empty one within the spread, 0.47 against 0.46 s with overlapping ranges) and the claim saves the start of Postgres and Redis, another 0.26 s. Claim over load in every run is 0.42 and golden image over load 0.73 (printed by the harness, from the medians of the second row). A first run on a busy host (load average 5.7), with no warm-up dropped, gave 1.22, 0.81 and 0.49 s for the same row. The load arm is cheaper here than the usual way: its empty Postgres is itself restored from a golden image, which skips `initdb`, while a fresh Postgres container took 0.73 s to be ready in [Cold cost of a fresh container](#cold-cost-of-a-fresh-container-and-what-a-lease-costs-per-service) and the hand-written per-run harness 1.00 s per run in the first comparison, against 0.46 s of `estol up` plus 0.23 s of migrations here. The ratio of 0.42 is therefore the conservative one. This SQL row measures a schema only (the 59 migrations), no fixture rows; fixtures were loaded only in the MongoDB and Elasticsearch rows.
+
+Not measured: Kafka with data (a snapshot of a Kafka data directory was not tried, so it is unknown whether a lease with topics and messages can be restored or pooled), MySQL with a loaded schema, and a Postgres schema and fixture that anyone can generate from this repository.
 
 ## Repeating a race, and why a lease is not a load test
 

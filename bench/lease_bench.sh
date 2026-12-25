@@ -14,7 +14,7 @@ PROFILE=$(cd "$(dirname "$PROFILE")" && pwd)/$(basename "$PROFILE")
 cd "$REPO" || exit 2
 tmp=$(mktemp -d) || exit 2; trap 'rm -rf "$tmp"' EXIT
 now() { perl -MTime::HiRes=time -e 'printf "%.6f\n", time'; }  # not python: its start-up time would sit inside every interval
-med() { sort -n | awk '{a[NR]=$1} END {printf "n=%d min=%.2f median=%.2f max=%.2f", NR, a[1], a[int((NR+1)/2)], a[NR]}'; }
+med() { sort -n | awk '{a[NR]=$1} END {m = (NR % 2) ? a[(NR+1)/2] : (a[NR/2] + a[NR/2+1]) / 2; printf "n=%d min=%.2f median=%.2f max=%.2f", NR, a[1], m, a[NR]}'; }
 echo "# $(date -u +%FT%TZ) profile=$PROFILE serial=$SN parallel=$PN"
 "$AB" golden --profile "$PROFILE" 2>/dev/null | tail -1
 echo "--- serial: up (json) then down, seconds to ready"

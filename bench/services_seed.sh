@@ -30,7 +30,7 @@ cleanup() {
 trap cleanup EXIT
 now() { perl -MTime::HiRes=time -e 'printf "%.6f\n", time'; }
 dt() { python3 -c "print(round($2-$1,2))"; }
-med() { sort -n | awk '{a[NR]=$1} END {printf "n=%d min=%.2f median=%.2f max=%.2f", NR, a[1], a[int((NR+1)/2)], a[NR]}'; }
+med() { sort -n | awk '{a[NR]=$1} END {m = (NR % 2) ? a[(NR+1)/2] : (a[NR/2] + a[NR/2+1]) / 2; printf "n=%d min=%.2f median=%.2f max=%.2f", NR, a[1], m, a[NR]}'; }
 host_free() { memory_pressure 2>/dev/null | awk '/free percentage/ {gsub(/%/,"",$5); print $5}'; }
 guard() { local hf; hf=$(host_free); if [ -n "$hf" ] && [ "$hf" -lt "$HOST_MIN_FREE" ]; then echo "  ABORT: host free memory ${hf}% < ${HOST_MIN_FREE}%"; exit 3; fi; }
 tcp_probe() {  # estol's tcpProbe: accepts and stays open 200 ms (docker's proxy accepts before the service listens)

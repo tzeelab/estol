@@ -21,7 +21,7 @@ RAW=bench-raw-$$
 cleanup() { ids=$(docker ps -a --filter "name=^${RAW}" -q); [ -z "$ids" ] || docker rm -f -v $ids >/dev/null 2>&1; rm -rf "$tmp"; }
 trap cleanup EXIT
 now() { perl -MTime::HiRes=time -e 'printf "%.6f\n", time'; }
-med() { sort -n | awk '{a[NR]=$1} END {printf "n=%d min=%.2f median=%.2f max=%.2f", NR, a[1], a[int((NR+1)/2)], a[NR]}'; }
+med() { sort -n | awk '{a[NR]=$1} END {m = (NR % 2) ? a[(NR+1)/2] : (a[NR/2] + a[NR/2+1]) / 2; printf "n=%d min=%.2f median=%.2f max=%.2f", NR, a[1], m, a[NR]}'; }
 host_free() { memory_pressure 2>/dev/null | awk '/free percentage/ {gsub(/%/,"",$5); print $5}'; }
 
 # service table: key image memory container-port env... (as K=V words) -- command words
