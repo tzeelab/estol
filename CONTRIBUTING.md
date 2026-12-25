@@ -19,8 +19,8 @@ for i in postgres:16-alpine redis:7-alpine postgres:16 mysql:8.4 memcached:alpin
 go test -tags docker -count=1 -timeout 15m ./...
 ```
 
-They create only leases of the profile `selftest` and remove them. Say in the pull request which daemon you ran them on.
-They were developed on macOS with a dedicated colima VM. The "docker" workflow runs them on an Ubuntu runner (best effort: it may fail without failing the build); it was started by hand six times: the first run failed a timing test (fixed since) and still showed green, so read the log; the next five passed, with four heavy-service tests skipped for lack of images. It is set to run nightly.
+They create only leases of the profiles `selftest` and `selftest-b` and remove them. Say in the pull request which daemon you ran them on.
+They were developed on macOS with a dedicated colima VM. The "docker" workflow runs them on an Ubuntu runner (best effort: it may fail without failing the build); it was started by hand six times: the first run failed a timing test (fixed since) and still showed green, so read the log; the next five passed, with four heavy-service tests skipped for lack of images. The pool tests added a fifth skip (Kafka as a warm lease), and the workflow allows five. It is set to run nightly.
 
 Names: the docker labels (`agentbed.*`), the image repository (`agentbed-golden/`), the container prefix (`agentbed-`), the
 colima profile and the state directory keep the tool's first name on purpose, because older leases and images are found by

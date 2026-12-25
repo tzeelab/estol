@@ -12,10 +12,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with: {go-version: stable}
-      - run: for i in postgres:16-alpine redis:7-alpine postgres:16 mysql:8.4 memcached:alpine; do docker pull $i; done
+      - run: for i in postgres:16-alpine redis:7-alpine postgres:16 mysql:8.4 memcached:alpine alpine:latest; do docker pull $i; done
       - run: go test -tags docker -count=1 -v -timeout 15m ./... | tee out.txt
         shell: bash   # bash -eo pipefail: a failing go test must fail the step, not tee
+        env:
+          ESTOL_DOCKER_HOST: unix:///var/run/docker.sock   # the test of `run --pool` starts the binary and needs the daemon named
       - name: too many skips
         run: |
-          # four heavy tests (kafka, rabbitmq, mongo, elasticsearch) are skipped on purpose because their images are not pulled
-          n=$(grep -c -- '--- SKIP' out.txt || true); echo "skipped: $n"; [ "$n" -le 4 ]
+          # five heavy tests (kafka twice: the advertised port and the warm lease of a port-0 service, rabbitmq, mongo, elasticsearch) are skipped on purpose because their images are not pulled
+          n=$(grep -c -- '--- SKIP' out.txt || true); echo "skipped: $n"; [ "$n" -le 5 ]
