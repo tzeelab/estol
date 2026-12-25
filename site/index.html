@@ -203,7 +203,7 @@ nav a:hover{color:var(--ink)}
 .term pre{margin:0;padding:18px;white-space:pre-wrap;overflow-wrap:anywhere;font:400 .76rem/1.75 var(--mono);tab-size:2;flex:1}
 .term .k{color:#A9C1DA}.term .s{color:#F0CF8E}.term .p{color:var(--accent)}.term .o{color:var(--ink-2)}
 .own{gap:clamp(28px,4vw,52px);align-items:center;margin-top:44px}
-@media (min-width:921px){.own{grid-template-columns:minmax(0,1.24fr) minmax(0,1fr)}.own pre{font-size:.75rem}#compose .own{grid-template-columns:minmax(0,1.42fr) minmax(0,1fr)}#races .own{align-items:start}#data .own{grid-template-columns:minmax(0,1.1fr) minmax(0,1fr)}#data .clash li{grid-template-columns:124px minmax(0,1fr)}.own .clash li{grid-template-columns:112px minmax(0,1fr)}}
+@media (min-width:921px){.own{grid-template-columns:minmax(0,1.24fr) minmax(0,1fr)}.own pre{font-size:.75rem}#compose .own{grid-template-columns:minmax(0,1.42fr) minmax(0,1fr)}#races .own{align-items:start}#data .own,#warm .own{grid-template-columns:minmax(0,1.1fr) minmax(0,1fr)}#data .clash li{grid-template-columns:124px minmax(0,1fr)}.own .clash li{grid-template-columns:112px minmax(0,1fr)}}
 .cap{font-size:.88rem;line-height:1.5;color:var(--ink-2);margin:16px 0 0;max-width:92ch}
 
 /* ---- races ---- */
@@ -404,7 +404,7 @@ footer{padding:34px 0 44px;background:#12304A!important}
           <div class="install"><code id="inst">go install github.com/tzeelab/estol@latest</code><button class="copy" type="button" data-copy="#inst" aria-label="Copy the install command">Copy</button></div>
           <a class="btn" href="https://github.com/tzeelab/estol"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-github"/></svg>Star on GitHub</a>
         </div>
-        <p class="needs">It's one Go binary on top of the Docker you already have, with no daemon, no account and an MIT licence. New in v0.2.0, it <a href="#compose">runs the compose file you already have</a>.</p>
+        <p class="needs">It's one Go binary on top of the Docker you already have, with no daemon, no account and an MIT licence. It <a href="#compose">runs the compose file you already have</a>, and new in v0.3.0, it can <a href="#warm">keep the next databases warm</a>.</p>
       </div>
     </div>
 
@@ -564,6 +564,32 @@ postgres://admin:admin@127.0.0.1:35006/app?sslmode=disable
       </ul>
     </div>
     <p class="cap">These are medians, measured one at a time on synthetic test data. The image builds once, and again when your fixtures change. <a href="https://github.com/tzeelab/estol/blob/main/docs/services.md#loading-in-every-run-against-a-snapshot-2026-12-24-v020">All runs and the method</a></p>
+  </div>
+</section>
+
+<section class="warm night" id="warm" aria-labelledby="wl-h">
+  <div class="wrap">
+    <h2 id="wl-h">Have the next database waiting.</h2>
+    <p class="lede">New in v0.3.0: estol can start leases ahead of time, pause them, and hand one over when a run asks for it. The services are up and your schema and data are already in place, so an Elasticsearch that needs 6.722&nbsp;s from a normal start takes its first write after 0.443&nbsp;s.</p>
+    <div class="terms own">
+      <div class="card">
+        <div class="card-h"><h3>Time until the first write</h3><button class="tbl-btn" type="button" aria-pressed="false" data-tbl="warm">Table</button></div>
+        <p class="sub">Lower is better, n=5</p>
+        <div class="legend" aria-hidden="true"><span><i style="background:var(--gray)"></i>estol, normal start</span><span><i style="background:var(--accent)"></i>estol, warm lease</span></div>
+        <div id="c-warm"></div>
+      </div>
+      <div class="stack">
+        <div class="term"><div class="term-h">Keep two ready</div>
+<pre><span class="p">$</span> estol pool fill -n 2
+<span class="p">$</span> estol run --pool 2 -- go test ./...</pre></div>
+        <ul class="clash">
+          <li><b>Refills itself</b><span>With <code>--pool</code>, estol tops the pool up after your run, once the machine is quiet. There's still no daemon.</span></li>
+          <li><b>With your data</b><span>500,000 Elasticsearch documents were ready in 0.23&nbsp;s, compared with 6.17&nbsp;s from a snapshot and 12.27&nbsp;s when the run loads them itself.</span></li>
+          <li><b>Gives way</b><span>A warm lease keeps its memory while it waits. When a new run needs the room, estol removes the waiting ones first.</span></li>
+        </ul>
+      </div>
+    </div>
+    <p class="cap">Medians from the start of <code>estol up</code> until a write is accepted. Kafka and Elasticsearch started empty here, Postgres and MySQL with a small schema, and the start of a warm lease was paid earlier, when the pool was filled. The pool works with services listed in the profile itself, without compose or <code>after_ready</code>. <a href="https://github.com/tzeelab/estol/blob/main/docs/pool.md">Read the pool guide</a></p>
   </div>
 </section>
 
@@ -753,7 +779,7 @@ cd estol &amp;&amp; go build -o estol .</pre><p>It uses the standard library onl
       <details><summary>What happens when an agent crashes?</summary><p><code>estol run</code> removes its containers and volumes when the command ends, fails or gets interrupted. If estol itself is killed, the next <code>up</code>, <code>run</code> or <code>gc</code> sees the owner is gone and cleans up once the lease is two minutes old.</p></details>
       <details><summary>How many agents can run at once?</summary><p>Up to 12, as long as they fit in your Docker VM's memory. Bigger services count for more; the 6&nbsp;GiB VM we tested holds 12 small ones, and ten runs at once peaked at 3143&nbsp;MiB. <code>estol ls</code> shows who holds the slots.</p></details>
       <details><summary>Is it safe to hand to an agent?</summary><p>Services are published on 127.0.0.1 only. A profile is code, though: its <code>migrate</code> and <code>after_ready</code> commands run on your machine with your permissions, so an agent that can edit <code>.estol.json</code> can run host commands. A compose file is code too, because it can mount host paths. Read both before you run estol in a repository you didn't write.</p></details>
-      <details><summary>How mature is it?</summary><p>It's at v0.2.0 and in active development, so the profile format may still change before 1.0. The Docker tests pass on Linux in CI, and the full benchmark method is in the repository.</p></details>
+      <details><summary>How mature is it?</summary><p>It's at v0.3.0 and in active development, so the profile format may still change before 1.0. The Docker tests pass on Linux in CI, and the full benchmark method is in the repository.</p></details>
       <details><summary>What does the name mean?</summary><p>estol is Catalan for a fleet, pronounced es-TOL. Each agent is a ship, and each ship gets its own bottle.</p></details>
     </div>
   </div>
@@ -835,6 +861,11 @@ cd estol &amp;&amp; go build -o estol .</pre><p>It uses the standard library onl
    {"svc":"MongoDB","sub":"400,000 documents","fresh":{"v":"2.96","lo":"2.94","hi":"3.06","n":"5"},"lease":{"v":"0.97","lo":"0.96","hi":"1.04","n":"5"}},
    {"svc":"Elasticsearch","sub":"2 million documents","fresh":{"v":"33.83","lo":"33.68","hi":"34.23","n":"3"},"lease":{"v":"8.04","lo":"7.47","hi":"8.08","n":"3"}},
    {"svc":"Elasticsearch","sub":"500,000 documents","fresh":{"v":"14.45","lo":"13.55","hi":"15.21","n":"5"},"lease":{"v":"6.64","lo":"6.30","hi":"7.43","n":"5"}}]},
+ "warm":{"unit":"s","max":8,"step":2,"groups":[
+   {"svc":"Elasticsearch","fresh":{"v":"6.722","lo":"6.621","hi":"7.358"},"lease":{"v":"0.443","lo":"0.376","hi":"0.469"}},
+   {"svc":"Kafka 3.9","fresh":{"v":"2.494","lo":"2.448","hi":"2.640"},"lease":{"v":"1.344","lo":"1.332","hi":"1.427"}},
+   {"svc":"MySQL 8.4","fresh":{"v":"0.714","lo":"0.675","hi":"0.871"},"lease":{"v":"0.235","lo":"0.226","hi":"0.257"}},
+   {"svc":"Postgres 16","fresh":{"v":"0.393","lo":"0.361","hi":"0.513"},"lease":{"v":"0.313","lo":"0.270","hi":"0.330"}}]},
  "ten":{"unit":"s","max":600,"step":100,"rows":[
    {"k":"Ten at once","sub":"measured, 3 rounds","v":"99.7","lo":"97.6","hi":"99.7","hl":true},
    {"k":"One after another","sub":"computed, not measured","v":"460","comp":true}]}
@@ -970,7 +1001,7 @@ function tableFor(host,head,rows){
   head.forEach(function(h){tr.appendChild(el('th','',h))});th.appendChild(tr);t.appendChild(th);
   var tb=el('tbody');rows.forEach(function(r){var x=el('tr');r.forEach(function(c,i){x.appendChild(el('td',i>0?'n':'',c))});tb.appendChild(x)});t.appendChild(tb);w.appendChild(t);host.appendChild(w)
 }
-var state={sc:0,tbl:{time:false,start:false,ten:false,data:false}};
+var state={sc:0,tbl:{time:false,start:false,ten:false,data:false,warm:false}};
 function scRows(spec,unit){return spec.rows.map(function(r){var a=D.arms[r.arm];return (r.bad||r.skip)?[a.name,r.skip?'not run again':'wrong results',r.tip||r.bad,'']:[a.name,fmtv(r.v,unit),r.lo!=null&&r.lo!==r.hi?r.lo+' to '+r.hi:'',a.desc.slice(0,0)]})}
 function renderScenario(){
   var s=D.scenarios[state.sc];
@@ -1001,6 +1032,7 @@ function renderPairs(key,A,B){
 }
 function renderStart(){renderPairs('start','fresh container','estol lease')}
 function renderData(){renderPairs('data','loaded in every run','estol snapshot')}
+function renderWarm(){renderPairs('warm','normal start','warm lease')}
 function renderTen(){
   var host=$('#c-ten'),spec=D.ten;
   if(state.tbl.ten){tableFor(host,['Setup','Wall time','Range (min to max)'],spec.rows.map(function(r){return[r.k+' ('+r.sub+')',(r.comp?'about ':'')+r.v+' s',r.lo?r.lo+' to '+r.hi:'']}));return}
@@ -1016,8 +1048,8 @@ function renderTen(){
 }
 var tabs=$('#tabs');
 D.scenarios.forEach(function(s,i){var b=el('button','tab',s.tab);b.type='button';var sm=el('small','',s.sub);b.appendChild(sm);b.addEventListener('click',function(){state.sc=i;renderScenario()});tabs.appendChild(b)});
-$$('.tbl-btn').forEach(function(b){b.addEventListener('click',function(){var k=b.dataset.tbl;state.tbl[k]=!state.tbl[k];b.setAttribute('aria-pressed',String(state.tbl[k]));b.textContent=state.tbl[k]?'Chart':'Table';if(k==='time')renderScenario();else if(k==='start')renderStart();else if(k==='data')renderData();else renderTen()})});
-renderScenario();renderStart();renderData();renderTen();
+$$('.tbl-btn').forEach(function(b){b.addEventListener('click',function(){var k=b.dataset.tbl;state.tbl[k]=!state.tbl[k];b.setAttribute('aria-pressed',String(state.tbl[k]));b.textContent=state.tbl[k]?'Chart':'Table';if(k==='time')renderScenario();else if(k==='start')renderStart();else if(k==='data')renderData();else if(k==='warm')renderWarm();else renderTen()})});
+renderScenario();renderStart();renderData();renderWarm();renderTen();
 })();
 </script>
 <noscript><div class="wrap"><p>The charts need JavaScript. Every number on this page is in docs/benchmarks.md, docs/services.md or the README of the repository.</p></div></noscript>

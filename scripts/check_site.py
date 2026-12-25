@@ -5,7 +5,7 @@ Sources: docs/benchmarks.md, docs/services.md and README.md. Checked in site/ind
   - every value of the benchmark data block (#bench) as a number, and the numbers in its sentences;
   - every number in the visible text and in the meta descriptions that has a decimal point or three
     digits or more, and every "N of M" pair;
-  - every line of the run output, the compose profile, the race loop and the CLAUDE.md block, which must be copied from the README;
+  - every line of the run output, the compose profile, the pool commands, the race loop and the CLAUDE.md block, which must be copied from the README;
   - the SQL of the race, which must be the one in examples/race/redeem.sql.
 A number with a unit ("7.59 s", "554 MiB", "2.3 times", "17%") must appear with that unit in the sources, so a
 figure that exists elsewhere in another context does not pass. Small whole numbers (under 100) are not checked on their
@@ -62,7 +62,7 @@ for i, sc in enumerate(data["scenarios"]):
     for r in sc["time"]["rows"]:
         if "v" in r and not has_pair(r["v"], sc["time"]["unit"]):
             problems.append(f"data scenarios[{i}].time: {r['v']} {sc['time']['unit']} is not in the sources with that unit")
-for part in ("start", "data"):
+for part in ("start", "data", "warm"):
     for g in data[part]["groups"]:
         for k in ("fresh", "lease"):
             if not has_pair(g[k]["v"], "s"): problems.append(f"data {part} {g['svc']} {k}: {g[k]['v']} s is not in the sources")
@@ -78,14 +78,14 @@ for m in re.finditer(r'<meta [^>]*(?:description|og:description)[^>]*content="([
 # 3. terminal and CLAUDE.md blocks are quoted, not paraphrased
 readme = (root / "README.md").read_text()
 pres = re.findall(r"<pre[^>]*>(.*?)</pre>", page, re.S)
-for block in pres[1:3] + pres[4:6]:  # the run output, the compose profile, the race loop and the CLAUDE.md snippet
+for block in pres[1:4] + pres[5:7]:  # the run output, the compose profile, the pool commands, the race loop and the CLAUDE.md snippet
     for line in html.unescape(re.sub(r"<[^>]+>", "", block)).splitlines():
         line = line.strip().removeprefix("$ ").strip()
         if line and line not in readme:
             problems.append(f"quoted block: '{line[:70]}' is not in README.md")
 
 race = (root / "examples" / "race" / "redeem.sql").read_text()
-if html.unescape(pres[3]).strip() not in race:
+if html.unescape(pres[4]).strip() not in race:
     problems.append("quoted block: the SQL is not the one in examples/race/redeem.sql")
 
 print("\n".join(problems) if problems else "site numbers: every figure is in the sources")

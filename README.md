@@ -25,6 +25,7 @@ estol run -- go test ./...
 - **Ready in about half a second.** Postgres and MySQL start with your migrations already applied.
 - **Gone afterwards.** The containers are removed when the command ends, fails or is interrupted.
 - **Works from outside your tests.** Any language, any command. Addresses arrive as environment variables.
+- **Can be waiting for you.** Keep a few [warm leases](#want-them-ready-before-you-ask) and slow services such as Elasticsearch are there in under half a second.
 - **Runs your compose file too.** Every run gets [its own copy of the stack](#already-have-a-compose-file), without changes to the file.
 
 It is one Go binary that uses your existing Docker. There is no daemon and no account.
@@ -200,6 +201,34 @@ What stays is the start of the service itself: under a second for MongoDB, 6 to 
 
 <sub>Medians on one machine, with data made up for the test. The image is built once, in 7 to 41 s. Elasticsearch was loaded by one client. The 10.32 s was measured a day before the 1.16 s. Method: <a href="docs/services.md#loading-in-every-run-against-a-snapshot-2026-12-24-v020">docs/services.md</a>.</sub>
 
+### Want them ready before you ask?
+
+New in v0.3.0. estol can start leases ahead of time and pause them. The next `estol up` or `estol run` takes one instead of starting from scratch:
+
+```sh
+estol pool fill -n 2
+estol run --pool 2 -- go test ./...
+```
+
+`pool fill` makes the warm leases, and `--pool` (or `ESTOL_POOL=2`) brings their number back up after each run, in a short process of its own. When none is left, the run starts the normal way.
+
+| Time until the first write | Normal start | Warm lease |
+|---|---|---|
+| Elasticsearch 8.17 | 6.722 s | **0.443 s** |
+| Kafka 3.9 | 2.494 s | **1.344 s** |
+| MySQL 8.4 | 0.714 s | **0.235 s** |
+| Postgres 16 | 0.393 s | **0.313 s** |
+
+Your schema and snapshot data are in a warm lease as well. With 500,000 Elasticsearch documents, a lease took 0.23 s from the pool, 6.17 s from a snapshot, and 12.27 s when every run loaded them.
+
+- A warm lease holds its memory while it waits: 65 MiB for Postgres, about 680 MiB for Elasticsearch. When a new lease needs the room, the waiting ones are removed first.
+- Profiles with `compose` or `after_ready` cannot use the pool.
+- Use the same estol version everywhere on one Docker daemon.
+
+The guide is [docs/pool.md](docs/pool.md).
+
+<sub>Medians, n=5, on one machine. Kafka and Elasticsearch start empty in the table, Postgres and MySQL with a small schema. The start of a warm lease is paid earlier, during the fill. Method: <a href="docs/benchmarks.md#warm-leases">docs/benchmarks.md</a>.</sub>
+
 ### Chasing a race condition?
 
 Many races can be tried only once per database: when two customers have used the last coupon, it is gone. In a lease every try starts from the same data, so you can repeat it, several at a time. This is [`examples/race/`](examples/race):
@@ -237,6 +266,7 @@ Do not edit .estol.json unless the task is about the profile.
 | `estol ls` | Show the running leases and the limit |
 | `estol up` / `estol down ID` | Start a lease and keep it / remove it |
 | `estol reset ID` | Put a lease's databases back to the golden image, on the same ports |
+| `estol pool fill` / `estol pool drain` | Keep warm leases ready / remove the ones nobody has taken |
 | `estol gc` | Remove dead leases and old golden images |
 | `estol doctor` | Check Docker, the lease limit and missing images |
 
@@ -267,6 +297,7 @@ Tested database versions: Postgres 16 and MySQL 8.4, and through a compose file 
 - [Compose](docs/compose.md): run an existing compose file, once per agent
 - [Usage](docs/usage.md): commands, exit codes, choosing a Docker daemon, a dedicated VM, limits
 - [Services](docs/services.md): how each kind of service is built and started
+- [Warm leases](docs/pool.md): when a pool pays off, what it costs, and its limits
 - [Design](docs/design.md): how it works inside, and why
 - [Benchmarks](docs/benchmarks.md): every number, how it was measured, and what it does not show
 
