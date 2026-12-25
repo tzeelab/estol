@@ -20,12 +20,13 @@ All commands except `check`, `version` and `help` need a reachable daemon. `--pr
 
 | command | what it does |
 |---|---|
-| `estol run [--ttl D] [--wait D] -- CMD ARGS` | lease, run the command with the lease's environment, release. `--ttl` default 2h, above 0 and at most 720h: the lease expires after that, but a live owner PID keeps it up to 24 h longer. If this process dies, the next `up`, `run` or `gc` removes the lease once it is 2 min old. `--wait` default 0: how long to wait for a free slot |
+| `estol run [--ttl D] [--wait D] -- CMD ARGS` | lease, run the command with the lease's environment, release. `--ttl` default 2h, above 0 and at most 720h: the lease expires after that, but a live owner PID keeps it up to 24 h longer. If this process dies, the next `up`, `run` or `gc` removes the lease once it is 2 min old. `--wait` default 0: how long to wait for a free slot. `--pool N` (or `ESTOL_POOL=N`) keeps N warm leases for the next run, see [pool.md](pool.md) |
 | `estol up [--ttl D] [--wait D] [--json]` | lease with no command. Prints `export NAME='value'` lines (or JSON). It has no owner PID, so it lives until `down` or its TTL (default 2h) has passed and a later `up`, `run` or `gc` removes it |
 | `estol down ID... \| --all` | remove leases. `--all` removes every lease on the daemon, also those of other runs |
 | `estol ls` | leases, host ports, age, time to expiry, owner PID, memory budget (`MIB`), state; and the lease limit and how much of the memory is budgeted |
 | `estol gc [--keep-golden N]` | remove expired, orphaned and half-made leases, networks and volumes that a killed compose lease left, expired build containers and the build volumes of crashed generic snapshot builds; remove golden image sets beyond the newest N (default 5) per profile, never one built in the last 24 h |
 | `estol golden` | build, or find, the golden images of the profile (`run` does it for you) |
+| `estol pool fill [-n N] [-ttl D] [-claim-ttl D] [-idle]`, `estol pool drain` | keep paused, ready leases of the profile that `up` and `run` take instead of starting one; remove the ones nobody has taken. Opt-in, no compose profiles and no `after_ready`; see [pool.md](pool.md) |
 | `estol reset [flags] ID [SERVICE...]` | put the services of a lease that have a golden image (Postgres, MySQL, generic with `snapshot`) back to it: same host ports, labels and expiry. Changed `key_paths` files are loaded first. Flags go before the id |
 | `estol doctor` | docker version and VM size, lease limit, and whether the profile's images are present |
 | `estol check [--profile FILE]` | read the profile without Docker (a compose file needs the docker CLI and its compose plugin, but no daemon): services, placeholders, the environment a lease would get |
@@ -33,7 +34,7 @@ All commands except `check`, `version` and `help` need a reachable daemon. `--pr
 
 ## Variables and signals
 
-`run` also gives the command `ESTOL_LEASE`, `ESTOL_PORT<n>`, and for each service `ESTOL_<SERVICE>_PORT`, `_ADDR` (and `_DSN` for Postgres and MySQL; `_<PORTNAME>_PORT` and `_ADDR` for generic services). Every `ESTOL_*` name is also set as `AGENTBED_*`. `ESTOL_MAX` sets the lease limit and `ESTOL_STATE` the lock directory. A nested `estol run` with the same profile inside a run reuses its lease. Without a terminal on stdin, the command runs in its own process group, gets the signals estol receives, and whatever it leaves behind is stopped when it ends (TERM, then KILL after 2 s). At a terminal it stays in your group.
+`run` also gives the command `ESTOL_LEASE`, `ESTOL_PORT<n>`, and for each service `ESTOL_<SERVICE>_PORT`, `_ADDR` (and `_DSN` for Postgres and MySQL; `_<PORTNAME>_PORT` and `_ADDR` for generic services). Every `ESTOL_*` name is also set as `AGENTBED_*`. `ESTOL_MAX` sets the lease limit and `ESTOL_STATE` the lock directory (with the pool also its claim files). `ESTOL_POOL=N` makes every `run` keep N warm leases, see [pool.md](pool.md). A nested `estol run` with the same profile inside a run reuses its lease. Without a terminal on stdin, the command runs in its own process group, gets the signals estol receives, and whatever it leaves behind is stopped when it ends (TERM, then KILL after 2 s). At a terminal it stays in your group.
 
 ## Exit codes
 
@@ -98,6 +99,7 @@ JSON
 - **Containers.** Each has a memory limit and a process limit (512; Redis 128). The tmpfs of a data directory is the memory limit minus 192 MiB (at least 128 MiB). It counts against the container's memory limit together with the memory of the service itself, so a service that needs more than 192 MiB of its own can be OOM-killed before the tmpfs is full: MongoDB with `memory: 1g` was killed while loading a set that ends at 346 MiB of data and indexes, and ran without being killed with 2 GiB (see [services.md](services.md)); the default of a generic service is 256m. Give the service that loads much data a higher `memory`. That a full Postgres or MySQL data directory ends in "no space" and not in an OOM kill was not tested.
 - **PID namespace.** Lease ownership uses a PID, so every estol process that shares one daemon must share a PID namespace. Agents in separate containers or sandboxes that mount the docker socket can have a live lease reaped after two minutes.
 - **Symlinks.** `init_sql_files` and `key_paths` are checked as paths only. A symlink inside the repo is followed, also to a file outside it.
+- **Warm leases** (the pool) are opt-in and have limits of their own: no compose profiles, no `after_ready`, one estol version per daemon, measured on colima only (its docker tests also pass on an Ubuntu runner). They are in [pool.md](pool.md#limits).
 - **Two OS users on one daemon** use separate admission locks (the lock is in each user's state directory), so together they can exceed the cap.
 - **Services.** Postgres 16 and MySQL 8.4 images were tested. MariaDB, MySQL 8.0 and 9, and Postgres 18 were not. For services of a compose file see [compose.md](compose.md#limits). Generic services start empty unless the profile gives `snapshot` (tested with MongoDB 7, Elasticsearch 8.17 and Redis).
 - **Platforms.** macOS with colima is the setup it was developed and measured on; Linux was checked in CI (see [Requirements and platforms](#requirements-and-platforms)). A daemon on another machine does not work. The loopback check applies to `--host`, the variables, the config file and `DOCKER_HOST`; the endpoint of a docker context is not checked, so a context that points at a remote daemon would make leases there, where their ports are not reachable from your machine.
@@ -111,10 +113,10 @@ estol was called `agentbed` until 2026-12-23. What is stored under the old name 
 - containers `agentbed-<id>-<service>` (builds: `agentbed-build-<key>-<service>`, and for a generic snapshot service its data copy `agentbed-build-<key>-<service>-copy`, and a volume with the build's name); images `agentbed-golden/<profile>/<service>:<key>`;
 - compose leases also have networks and volumes named `agentbed-<id>_...`;
 - labels `agentbed.*` (leases carry `agentbed.v2.*`; golden images carry `agentbed.golden`, `agentbed.role=golden`);
-- the state directory `~/.local/state/agentbed` (`$XDG_STATE_HOME/agentbed`; lock files only; `ESTOL_STATE` moves it) and the colima profile `agentbed` with the socket `~/.colima/agentbed/docker.sock`;
+- the state directory `~/.local/state/agentbed` (`$XDG_STATE_HOME/agentbed`; lock files, and with the pool its claim files, drain markers and `pool-fill.log`; `ESTOL_STATE` moves it) and the colima profile `agentbed` with the socket `~/.colima/agentbed/docker.sock`;
 - fallbacks that are still read: `AGENTBED_*` variables after `ESTOL_*`, `.agentbed.json` after `.estol.json`, `~/.config/agentbed/` after `~/.config/estol/`.
 
-To clean up: `estol down --all` removes every lease on the daemon. `estol gc` removes dead leases and old golden images. Golden images are listed with `docker image ls --filter label=agentbed.golden` and removed with `docker rmi REPOSITORY:TAG`. `scripts/vm.sh delete` removes the whole VM. Delete the state directory by hand if you want it gone.
+To clean up: `estol down --all` removes every lease on the daemon. `estol gc` removes dead leases and old golden images. Golden images are listed with `docker image ls --filter label=agentbed.golden` and removed with `docker rmi REPOSITORY:TAG`. `scripts/vm.sh delete` removes the whole VM. Delete the state directory by hand if you want it gone, but not while a claimed warm lease runs (see [pool.md](pool.md#limits)): `estol down --all` first.
 
 ## Notes on the quickstart output
 

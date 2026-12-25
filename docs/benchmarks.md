@@ -15,6 +15,8 @@ Every number below was produced by a script. The table says which one, and wheth
 | Cost of a fresh container, no estol | `bench/fresh_baseline.sh` | yes (stock images only) |
 | Cost per kind of service, Kafka | `bench/services_bench.sh` (Kafka needs `EXT=1`) | yes (needs the images and `examples/kafka.json`) |
 | Repeating a race, pgbench in a lease | `bench/race.sh`, `bench/tps.sh` | yes (needs `postgres:16-alpine` and `examples/race`) |
+| Warm leases: claim against cold start, memory held | `bench/pool_bench.sh` | yes (needs the images of the four services and `examples/kafka.json`) |
+| Warm leases held for one hour | private sampler, not shipped | no |
 
 `scale.sh` and `lease_bench.sh` were edited after the runs below: the wording of their summary lines changed, not what they measure. Intervals are timed with `perl` `Time::HiRes`, because the start-up of python (0.115 s on the test machine) would sit inside every interval.
 
@@ -207,6 +209,29 @@ Source: `bench/restart.sh`, run once (n=1) on 2026-12-21 against a dedicated col
 - The `run` that was in progress kept its command's exit code (5) and printed `LEASE ... LOST during the run`. The code prints that line only when the command's exit code is not 0.
 - End state: 0 leases, 0 estol containers, 0 containers of any kind, 0 volumes in the daemon.
 
+## Warm leases
+
+Source: `bench/pool_bench.sh 5`, run on 2026-12-25 on the dedicated VM (docker 29.5.2, Ubuntu 24.04.4, 4 CPUs, 5.8 GiB), n=5 per service, each warm lease waiting 125 s before it was claimed. Script yes. The binary was the one of the commit that adds the pool. What the pool is: [pool.md](pool.md).
+
+Both arms time `estol up --json` and then the wait until the first write is accepted (a row in Postgres and MySQL, a document in Elasticsearch, a record in Kafka); the index or topic is made before that write and is not timed. The cold arm and the claim arm use two state directories, so the cold arm cannot take a warm lease, and the cold arm ran while the warm leases of its batch aged. Medians, with the range in brackets, in seconds:
+
+| service | cold start, up + first write | claim, up + first write | claim / cold | of that, `estol up` of the claim | making one warm lease (`pool fill`) | paused warm lease: docker stats | budget in `estol ls` |
+|---|---|---|---|---|---|---|---|
+| Postgres 16 | 0.393 [0.361-0.513] | 0.313 [0.270-0.330] | 0.80 | 0.249 | 0.56 | 64.6 MiB | 400 MiB |
+| MySQL 8.4 | 0.714 [0.675-0.871] | 0.235 [0.226-0.257] | 0.33 | 0.179 | 0.78 | 235.7 MiB | 400 MiB |
+| Kafka 3.9 (`examples/kafka.json`) | 2.494 [2.448-2.640] | 1.344 [1.332-1.427] | 0.54 | 1.158 | 3.55 | 282.7 MiB | 457 MiB |
+| Elasticsearch 8.17 | 6.722 [6.621-7.358] | 0.443 [0.376-0.469] | 0.066 | 0.159 | 6.95 | 679.3 MiB | 685 MiB |
+
+Every claim got a warm lease (5 of 5 per service) and no write failed. `estol ls`, one docker listing, which is the floor of any estol call, took 0.04 to 0.05 s. The differences of the medians in the table, which are the time a claim saves: Postgres 0.08 s, MySQL 0.48 s, Kafka 1.15 s and Elasticsearch 6.28 s.
+
+The claim of Kafka is slower than the others because a claim waits for the profile's readiness check again after the unpause, and the `ready_cmd` of the example starts a Kafka client (a JVM). How much of the 1.16 s that is was not measured separately.
+
+How much the Postgres claim saves moves with the load of the host. In this run the host was busy (1-minute load average 3.9 to 11.6, printed by the script before every batch; the VM 0.08 to 0.42) and the Postgres ratio was 0.80. A first run of an earlier build the same day, with the host at 3.3 to 7.5, gave 0.64, 0.32, 0.49 and 0.066 for the four services; and a Postgres-only comparison of the two builds (`SERVICES=pg AGE=60`, n=5, old, new, old, new, host load about 2.5) gave claim / cold of 0.67, 0.61, 0.63 and 0.62, with claim totals of 0.231, 0.219, 0.227 and 0.214 s, so the later build is not slower. Read the Postgres saving as 0.08 to 0.14 s.
+
+The memory column is the sum of `docker stats` of the paused containers of one warm lease, read when the youngest of its batch was 125 s old: it counts the tmpfs of the data directory and the processes, not the page cache. A warm lease of Elasticsearch holds about all of the 685 MiB estol budgets for it (one of the five read 691 MiB, above it), a warm lease of MySQL or Kafka about three fifths, Postgres about a sixth.
+
+A separate hold of one hour, with two warm leases each of MySQL, Kafka and Elasticsearch (a private sampler that reads the VM's own memory counters, not shipped, so not reproducible from this repository), found no growth in what they held (0.0 MiB change per lease over 13 samples) and gave 237, 289 and 684 MiB per warm lease, within 3% of the docker stats figures above. Six claims after that hour took 0.18 to 0.34 s for `estol up`; the Kafka of that sampler used a `ready_port` check, not the `ready_cmd` of `examples/kafka.json`.
+
 ## Repeating a race, and why a lease is not a load test
 
 Both parts were measured on 2026-12-24 on the dedicated VM (4 CPUs, 6 GiB) with estol v0.2.0 and `postgres:16-alpine`, on a machine that was doing other work (load average about 6).
@@ -257,3 +282,4 @@ A lease alone is about twice as fast as the plain container, because its data di
 - The comparison has no drift check at the end (the first arm was not repeated), and n is 5 at most (3 in the heavy run, 2 in the patched run). Do not read differences smaller than the printed ranges.
 - Memory peaks were measured with `shared_buffers=128MB`. The current default is 32MB, which in the variants run took 6.4% off the sum of peaks. Nothing was re-measured with the new default except as the `shared_buffers=32MB` rows.
 - The restart test is a single run (n=1). The ten-run test has 3 rounds.
+- Warm leases: one full run of the script (n=5 per service), on one VM, with the host at a load of 4 to 12 while it ran; the Postgres figures changed between runs by more than the range of one run. A claim was measured on a warm lease that waited about two minutes, not hours. What a warm lease does to a service that depends on the clock was not measured, and Docker Desktop, OrbStack and Linux hosts were not tried.
