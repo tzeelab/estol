@@ -18,8 +18,9 @@ import (
 )
 
 // Real docker, real containers. Run: go test -tags docker -count=1 -timeout 15m ./...
-// Every lease made here has the profile name "selftest"; the tests count and remove only those, so they can run on a
-// daemon that other agents use (the capacity test sets the limit to what is already there plus its own).
+// Every lease made here has the profile name "selftest" (the pool tests also "selftest-b"); the tests remove only those, so they can run on a
+// daemon that other agents use (the capacity test sets the limit to what is already there plus its own). The pool tests are the exception:
+// some count every agentbed- container on the daemon, and the idle-gate test reads the CPU of all of them, so run those on a daemon with no other leases.
 
 func testApp(t *testing.T, extra int) *App {
 	t.Helper()
@@ -41,7 +42,7 @@ func testApp(t *testing.T, extra int) *App {
 	t.Cleanup(func() { // nothing of ours may survive the test
 		ls, _, _ := a.List()
 		for _, l := range ls {
-			if l.Profile == "selftest" {
+			if strings.HasPrefix(l.Profile, "selftest") { // selftest, and selftest-b of the pool tests
 				a.Down(l.ID)
 			}
 		}

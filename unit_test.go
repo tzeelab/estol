@@ -665,8 +665,15 @@ func TestServiceProfileErrors(t *testing.T) {
 	}
 }
 
+// psFmt and parsePS must agree on the number of fields: a field added to one alone would make every lease unreadable.
+func TestPSFormatHasTheFieldsParsePSReads(t *testing.T) {
+	if n := strings.Count(psFmt, "|") + 1; n != psFields {
+		t.Fatalf("psFmt has %d fields, parsePS reads %d", n, psFields)
+	}
+}
+
 func TestParsePSNewAndOlderLeases(t *testing.T) {
-	line := func(f ...string) string { return strings.Join(f, "|") }
+	line := func(f ...string) string { return strings.Join(append(f[:len(f):len(f)], "", "", "", ""), "|") } // the four pool fields at the end are empty
 	v2 := func(name, state, ports, lease, svc string) string {
 		return line(name, "", "", "", "", "", "", "", "", state, ports, lease, svc, "db,mail", "1900000000", "77", "41010,41011", "shop", "1800000000", "742", "")
 	}
@@ -679,9 +686,15 @@ func TestParsePSNewAndOlderLeases(t *testing.T) {
 		line("agentbed-build-0123456789ab-pg", "build", "", "1900000000", "", "", "", "", "", "running", "", "", "", "", "", "", "", "", "", "", ""),
 		line("agentbed-cccc3333-redis", "redis", "cccc3333", "1900000000", "", "", "old", "1800000000", "", "running", "", "", "", "", "", "", "", "", "", "", ""), // only redis left
 		line("agentbed-notours", "", "", "", "", "", "", "", "", "running", "", "", "", "", "", "", "", "", "", "", ""),
+		// a warm member of the pool: the last two fields are its key and the host ports estol picked for it
+		strings.Join([]string{"agentbed-dddd4444-db", "", "", "", "", "", "", "", "", "paused", "127.0.0.1:41051->9092/tcp", "dddd4444", "db", "db", "1900000000", "0", "41060", "shop", "1800000000", "900", "1900000000", "0123456789abcdef", "41051", "5ea1ed00", "c0ffee11"}, "|"),
+		// a line with the 21 fields of the version before the pool, the 23 before the state id, or the 24 before the checkout id, is not read (psFmt asks for 25)
+		strings.Join([]string{"agentbed-eeee5555-db", "", "", "", "", "", "", "", "", "running", "", "eeee5555", "db", "db", "1900000000", "0", "", "shop", "1800000000", "400", ""}, "|"),
+		strings.Join([]string{"agentbed-ffff6666-db", "", "", "", "", "", "", "", "", "running", "", "ffff6666", "db", "db", "1900000000", "0", "", "shop", "1800000000", "400", "", "", ""}, "|"),
+		strings.Join([]string{"agentbed-aabb7777-db", "", "", "", "", "", "", "", "", "paused", "", "aabb7777", "db", "db", "1900000000", "0", "", "shop", "1800000000", "400", "", "0123456789abcdef", "", "5ea1ed00"}, "|"),
 	}, "\n")
 	leases, builds := parsePS(out)
-	if len(leases) != 3 || len(builds) != 1 {
+	if len(leases) != 4 || len(builds) != 1 {
 		t.Fatalf("got %d leases %d builds: %+v", len(leases), len(builds), leases)
 	}
 	a := leases[0]
@@ -703,6 +716,17 @@ func TestParsePSNewAndOlderLeases(t *testing.T) {
 	}
 	if c := leases[2]; !c.Legacy || c.problem() == "" {
 		t.Fatalf("a lease with only redis left must be broken: %+v", c)
+	}
+	d := leases[3]
+	if d.ID != "dddd4444" || d.PoolKey != "0123456789abcdef" || !slices.Equal(d.Picked, []int{41051}) || d.PoolBy != "5ea1ed00" || d.PoolDir != "c0ffee11" || !d.Pooled() || !d.allPaused() || d.state() != "pooled" {
+		t.Fatalf("pooled member: %+v state %s", d, d.state())
+	}
+	if lab := strings.Join(d.labels("db"), " "); !strings.Contains(lab, vPool+"=0123456789abcdef") || !strings.Contains(lab, vPicked+"=41051") || !strings.Contains(lab, vPoolBy+"=5ea1ed00") || !strings.Contains(lab, vPoolDir+"=c0ffee11") {
+		t.Fatalf("a member keeps its pool labels: %s", lab)
+	}
+	d.Claimed = true
+	if lab := strings.Join(d.labels("db"), " "); strings.Contains(lab, vPool) || strings.Contains(lab, vPicked) || strings.Contains(lab, vPoolBy) || strings.Contains(lab, vPoolDir) {
+		t.Fatalf("a claimed lease is an ordinary lease and must not be re-created as a member: %s", lab)
 	}
 }
 

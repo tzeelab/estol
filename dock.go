@@ -137,7 +137,7 @@ func (d Docker) ImageExists(image string) bool {
 	return err == nil
 }
 
-// StateDir holds lock files only; all lease state lives in docker labels. It keeps the old name agentbed so that an
+// StateDir holds lock files and, for the pool, the claim records of claimed leases (pool.go); everything else about a lease lives in docker labels. It keeps the old name agentbed so that an
 // older binary and this one lock the same files: a new directory would let both pass the capacity check at once.
 func StateDir() (string, error) {
 	base := Env("STATE")

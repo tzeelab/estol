@@ -583,7 +583,7 @@ func (a *App) upCompose(o UpOpts) (*Result, error) {
 	fastStart := atoi(major) >= 25
 
 	weight := leaseWeightMiB(p)
-	lk, leases, err := a.admit(weight, o.Wait)
+	lk, leases, err := a.admit(weight, o.Wait, true)
 	if err != nil {
 		return nil, err
 	}

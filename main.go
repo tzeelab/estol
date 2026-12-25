@@ -27,6 +27,7 @@ const usageText = `estol (Catalan for a fleet, said es-TOL): isolated Postgres, 
   estol down ID... | --all             remove leases
   estol ls                             list leases
   estol gc                             remove expired or orphaned leases, prune old golden images
+  estol pool fill|drain [flags]        keep warm, paused leases of the profile that up and run take instead of starting one
   estol golden [flags]                 build (or find) the golden image for the profile
   estol reset [flags] ID [SERVICE...]  put a lease's services with a golden image back to it, on the same ports; changed key_paths files are loaded first
   estol doctor                         check docker, the VM size and the images
@@ -74,7 +75,7 @@ func (c *common) app(log io.Writer) (*App, error) {
 	if _, err := exec.LookPath("docker"); err != nil {
 		return nil, fmt.Errorf("docker CLI not found on PATH: install Docker Engine, Docker Desktop, colima or OrbStack")
 	}
-	info, err := a.D.Run(30*time.Second, "info", "--format", "{{.ServerVersion}}|{{.MemTotal}}")
+	info, err := a.D.Run(30*time.Second, "info", "--format", "{{.ServerVersion}}|{{.MemTotal}}|{{.ID}}")
 	if err != nil {
 		hint := ""
 		if cfg.StartHint != "" && host != "" && host == cfg.DockerHost { // only for the daemon the config describes
@@ -82,7 +83,11 @@ func (c *common) app(log io.Writer) (*App, error) {
 		}
 		return nil, fmt.Errorf("cannot reach docker (%s): %v%s", a.D.Where(), err, hint)
 	}
-	a.VMMiB = atoi(strings.Split(info, "|")[1]) >> 20
+	vm, engine, asked, err := parseInfo(info)
+	if err != nil {
+		return nil, fmt.Errorf("unexpected answer of docker info (%s): %v", a.D.Where(), err)
+	}
+	a.VMMiB, a.engineID, a.engineAsked = vm, engine, asked
 	if v := Env("MAX"); v != "" {
 		if a.MaxLeases = atoi(v); a.MaxLeases < 1 {
 			return nil, fmt.Errorf("ESTOL_MAX (or AGENTBED_MAX) must be a positive number")
@@ -241,6 +246,8 @@ func main() {
 		code = cmdLs(args)
 	case "gc":
 		code = cmdGC(args)
+	case "pool":
+		code = cmdPool(args)
 	case "golden":
 		code = cmdGolden(args)
 	case "reset":
@@ -301,6 +308,7 @@ func cmdRun(args []string) int {
 	c := addCommon(fs)
 	ttl := fs.Duration("ttl", 2*time.Hour, "lease lifetime when this process dies without releasing it; a live process keeps its lease longer")
 	wait := fs.Duration("wait", 0, "wait this long for a free lease slot")
+	poolN := fs.Int("pool", 0, "after the command, top the pool of warm leases of the profile up to this many (env ESTOL_POOL)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -316,6 +324,22 @@ func cmdRun(args []string) int {
 	p, repo, err := LoadProfile(c.profile, ".")
 	if err != nil {
 		return fail(err)
+	}
+	refill := *poolN // a pool the run tops up when it is done: only for a profile that can be pooled
+	if perr := poolEligible(p); refill > 0 && perr != nil {
+		fmt.Fprintln(os.Stderr, "estol: --pool:", perr)
+		return 2
+	} else if refill < 0 {
+		fmt.Fprintln(os.Stderr, "estol: --pool must be a positive number")
+		return 2
+	} else if refill == 0 && Env("POOL") != "" {
+		if n := atoi(Env("POOL")); n < 1 {
+			fmt.Fprintln(os.Stderr, "estol: ESTOL_POOL must be a positive number; ignored")
+		} else if perr != nil {
+			fmt.Fprintln(os.Stderr, "estol: ESTOL_POOL ignored:", perr)
+		} else {
+			refill = n
+		}
 	}
 	in := watchSignals(false) // before the lease exists: an early Ctrl-C must still clean up
 	app, err := c.app(os.Stderr)
@@ -371,7 +395,7 @@ func cmdRun(args []string) int {
 	if group {
 		child.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	}
-	rc := 0
+	rc, lost := 0, false
 	if err := child.Start(); err != nil {
 		rc = 127
 		fmt.Fprintln(os.Stderr, "estol:", err)
@@ -403,12 +427,22 @@ func cmdRun(args []string) int {
 		if rc != 0 {
 			if l, err := app.Find(res.ID); err == nil {
 				if why := lostReason(l); why != "" {
+					lost = true
 					fmt.Fprintf(os.Stderr, "estol: LEASE %s LOST during the run: %s. The failure may not come from your code.\n", res.ID, why)
 				}
 			}
 		}
 		if err := app.Down(res.ID); err != nil && err != errNoLease {
 			fmt.Fprintf(os.Stderr, "estol: release of %s failed (retry: estol down %s; the next up or gc removes it once the TTL has passed): %v\n", res.ID, res.ID, err)
+		}
+		// the release is the moment to make the next warm lease: in a process of its own, and only for a run that ended by itself
+		if refill > 0 && !lost && !app.stopped() {
+			refill = min(refill, app.MaxLeases-1)
+			if refill >= 1 {
+				if err := app.startRefill(c.profile, repo, refill, *ttl); err != nil {
+					fmt.Fprintln(os.Stderr, "estol: could not start the refill of the pool:", err)
+				}
+			}
 		}
 	}
 	return rc
@@ -420,9 +454,23 @@ func shouldForward(s os.Signal, grouped bool) bool {
 	return grouped || s != syscall.SIGINT
 }
 
+// parseInfo reads the answer to `docker info --format {{.ServerVersion}}|{{.MemTotal}}|{{.ID}}`: the memory of the VM in MiB and the daemon's ID.
+// asked is true when the answer had an ID field, even an empty one: a daemon that has no ID must not be asked again.
+func parseInfo(out string) (vmMiB int, engineID string, asked bool, err error) {
+	fields := strings.Split(strings.TrimSpace(out), "|")
+	if len(fields) < 2 {
+		return 0, "", false, fmt.Errorf("%q has no memory field", out)
+	}
+	vmMiB = atoi(fields[1]) >> 20
+	if len(fields) > 2 {
+		return vmMiB, strings.TrimSpace(fields[2]), true, nil
+	}
+	return vmMiB, "", false, nil
+}
+
 // checkTTL is the usage check of --ttl: more than zero, at most 30 days.
 func checkTTL(d time.Duration) error {
-	if d <= 0 || d > 30*24*time.Hour {
+	if d <= 0 || d > maxTTL {
 		return fmt.Errorf("--ttl %s: must be more than 0 and at most 720h (30 days)", d)
 	}
 	return nil

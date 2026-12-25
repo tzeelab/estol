@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -43,6 +44,10 @@ const (
 	vCreated  = "agentbed.v2.created"
 	vWeight   = "agentbed.v2.weight"   // MiB the lease is budgeted (leaseWeightMiB); leases of older binaries have none
 	vStartBy  = "agentbed.v2.start_by" // unix seconds: until then a container that does not run yet is no fault (compose leases)
+	vPool     = "agentbed.v2.pool"     // pool.go: the key of the profile a warm, paused member of the pool was made for
+	vPicked   = "agentbed.v2.picked"   // pool.go: the host ports estol picked for the member, in the order Svc.resolve asked for them
+	vPoolBy   = "agentbed.v2.pool_by"  // pool.go: which state dir made the member: only that one claims, evicts or removes it (its records live there)
+	vPoolDir  = "agentbed.v2.pool_dir" // pool.go: which checkout (repo dir) the member was made for: a drain, and the replacement of members of an older fixture state, stay in it
 )
 
 type App struct {
@@ -54,11 +59,18 @@ type App struct {
 	Log       io.Writer
 	Stop      <-chan struct{} // closed when the user interrupts; waits give up and the lease is removed
 	MaxNote   string          // appended to the capacity error: where the limit came from
+
+	EngineID    func() string // pool.go: who the daemon is; nil asks `docker info`. A seam for tests, which must not reach a daemon
+	engineAsked bool          // the docker info that opened the App had an ID field: an empty one means the daemon has none, and nobody asks again
+	engineID    string        // the daemon's ID, from the docker info that opened the App ("": scope asks the daemon itself)
+	scopeSet    bool          // scopeVal is known (guarded by scopeMu: App is copied by value in places, so it holds no lock of its own)
+	scopeVal    string
 }
 
 var (
 	errInterrupted = fmt.Errorf("interrupted")
 	errNoLease     = fmt.Errorf("no such lease")
+	errKeyDrift    = errors.New("the repository or an image changed while the pool was being filled")
 )
 
 // SetStop makes ch the interrupt signal: waits give up and running docker calls are killed. Cleanup (Down) ignores it.
@@ -100,13 +112,22 @@ type Lease struct {
 	StartBy  time.Time // zero, or until when its services may still wait for each other to start
 	Want     []string  // the services the lease was made with
 	Svc      map[string]*SvcState
-	Legacy   bool // made by a version before services: containers pg and redis
+	Legacy   bool   // made by a version before services: containers pg and redis
+	PoolKey  string // pool.go: set on a warm member made by `pool fill`
+	PoolBy   string // pool.go: id of the state dir that made it
+	PoolDir  string // pool.go: id of the checkout it was made for
+	Foreign  bool   // pool.go: made by another state dir: this one neither claims nor removes it, whatever state it is in (set by List)
+	Picked   []int  // pool.go: the host ports estol picked for it
+	Claimed  bool   // pool.go: a claim record exists; it decides OwnerPID, Expires and StartBy
 }
 
 var portMapRe = regexp.MustCompile(`127\.0\.0\.1:(\d+)->(\d+)/tcp`)
 
+const psFields = 25 // the fields of psFmt, parsePS reads exactly that many
+
 const psFmt = `{{.Names}}|{{.Label "agentbed.role"}}|{{.Label "agentbed.lease"}}|{{.Label "agentbed.expires"}}|{{.Label "agentbed.owner"}}|{{.Label "agentbed.ports"}}|{{.Label "agentbed.profile"}}|{{.Label "agentbed.created"}}|{{.Label "agentbed.redis"}}|{{.State}}|{{.Ports}}|` +
-	`{{.Label "agentbed.v2.lease"}}|{{.Label "agentbed.v2.service"}}|{{.Label "agentbed.v2.services"}}|{{.Label "agentbed.v2.expires"}}|{{.Label "agentbed.v2.owner"}}|{{.Label "agentbed.v2.ports"}}|{{.Label "agentbed.v2.profile"}}|{{.Label "agentbed.v2.created"}}|{{.Label "agentbed.v2.weight"}}|{{.Label "agentbed.v2.start_by"}}`
+	`{{.Label "agentbed.v2.lease"}}|{{.Label "agentbed.v2.service"}}|{{.Label "agentbed.v2.services"}}|{{.Label "agentbed.v2.expires"}}|{{.Label "agentbed.v2.owner"}}|{{.Label "agentbed.v2.ports"}}|{{.Label "agentbed.v2.profile"}}|{{.Label "agentbed.v2.created"}}|{{.Label "agentbed.v2.weight"}}|{{.Label "agentbed.v2.start_by"}}|` +
+	`{{.Label "agentbed.v2.pool"}}|{{.Label "agentbed.v2.picked"}}|{{.Label "agentbed.v2.pool_by"}}|{{.Label "agentbed.v2.pool_dir"}}`
 
 func atoi(s string) int { n, _ := strconv.Atoi(s); return n }
 
@@ -134,6 +155,7 @@ func (a *App) List() (leases []Lease, builds []Lease, err error) {
 		return nil, nil, err
 	}
 	leases, builds = parsePS(out)
+	a.mergeClaims(leases)
 	return leases, builds, nil
 }
 
@@ -142,7 +164,7 @@ func parsePS(out string) (leases []Lease, builds []Lease) {
 	m := map[string]*Lease{}
 	for line := range strings.SplitSeq(out, "\n") {
 		f := strings.Split(line, "|")
-		if len(f) != 21 || !strings.HasPrefix(f[0], "agentbed-") {
+		if len(f) != psFields || !strings.HasPrefix(f[0], "agentbed-") {
 			continue
 		}
 		name, role := f[0], f[1]
@@ -193,6 +215,18 @@ func parsePS(out string) (leases []Lease, builds []Lease) {
 		}
 		if l.StartBy.IsZero() {
 			l.StartBy = unixTime(f[20])
+		}
+		if l.PoolKey == "" {
+			l.PoolKey = f[21]
+		}
+		if len(l.Picked) == 0 {
+			l.Picked = splitInts(f[22])
+		}
+		if l.PoolBy == "" {
+			l.PoolBy = f[23]
+		}
+		if l.PoolDir == "" {
+			l.PoolDir = f[24]
 		}
 		if len(l.Want) == 0 && services != "" {
 			l.Want = strings.Split(services, ",")
@@ -279,6 +313,9 @@ func (l Lease) servicePorts() string {
 
 // state is "running" when every service runs, else the first problem.
 func (l Lease) state() string {
+	if l.Pooled() {
+		return l.poolState()
+	}
 	if p := l.problem(); p != "" {
 		return p
 	}
@@ -297,6 +334,12 @@ func (l Lease) labels(svc string) []string {
 	if !l.StartBy.IsZero() {
 		out = append(out, vStartBy+"="+strconv.FormatInt(l.StartBy.Unix(), 10))
 	}
+	if l.PoolKey != "" && !l.Claimed { // a claimed lease is an ordinary lease: Reset must not make it a member again
+		out = append(out, vPool+"="+l.PoolKey, vPoolBy+"="+l.PoolBy, vPoolDir+"="+l.PoolDir)
+		if len(l.Picked) > 0 {
+			out = append(out, vPicked+"="+joinInts(l.Picked))
+		}
+	}
 	return out
 }
 
@@ -310,6 +353,23 @@ func (l Lease) weightText() string {
 
 // shouldReap decides whether a lease is dead. Pure, so it is unit tested.
 func shouldReap(l Lease, now time.Time, alive func(int) bool) (bool, string) {
+	if l.Pooled() { // a warm member is paused on purpose and has no owner: only its expiry and a broken member count
+		if l.Foreign && !l.allPaused() {
+			// Claimed, in a scope whose record nobody here can read: its owner and its expiry are in that record. Treat it as an ordinary lease with a
+			// live owner, which v0.2.0 keeps for a day past its expiry; a broken fill of another scope is its own scope's business.
+			return !l.Expires.IsZero() && now.After(l.Expires.Add(24*time.Hour)), "expired"
+		}
+		if !l.Expires.IsZero() && now.After(l.Expires) {
+			return true, "expired"
+		}
+		if l.Foreign { // paused and unclaimed, or at least not claimed by anybody this scope can see: nothing but its expiry decides here
+			return false, ""
+		}
+		if p := l.poolFault(now); p != "" {
+			return true, p
+		}
+		return false, ""
+	}
 	// The TTL is the backstop for leases nobody owns (`up`) or whose owner died. A live owner keeps its lease past the
 	// TTL (a long suite), up to a day, in case the pid was reused by another process.
 	if !l.Expires.IsZero() && now.After(l.Expires) && (l.OwnerPID <= 0 || !alive(l.OwnerPID) || now.After(l.Expires.Add(24*time.Hour))) {
@@ -335,6 +395,7 @@ func pidAlive(pid int) bool {
 
 // Reap removes dead leases and expired build containers. It returns the ids removed. It returns the ids removed.
 func (a *App) Reap(now time.Time) ([]string, error) {
+	recs := a.claimIDs() // before docker: a record made after this read belongs to a lease the listing below still shows
 	leases, builds, err := a.List()
 	if err != nil {
 		return nil, err
@@ -342,6 +403,9 @@ func (a *App) Reap(now time.Time) ([]string, error) {
 	var gone []string
 	for _, l := range leases {
 		if ok, why := shouldReap(l, now, pidAlive); ok {
+			if l.Pooled() && !a.takeRecord(l.ID, claimRec{Expires: now.Add(10 * time.Minute).Unix()}) { // claimed since the listing: not ours to remove
+				continue
+			}
 			a.logf("reaping lease %s (%s)", l.ID, why)
 			if err := a.Down(l.ID); err != nil && err != errNoLease {
 				a.logf("could not remove %s: %v", l.ID, err)
@@ -356,6 +420,7 @@ func (a *App) Reap(now time.Time) ([]string, error) {
 			gone = append(gone, b.ID)
 		}
 	}
+	a.sweepRecords(recs, leases)
 	return gone, nil
 }
 
@@ -394,22 +459,43 @@ func (a *App) Down(id string) error {
 	if !idRe.MatchString(id) {
 		return fmt.Errorf("lease id %q is not 8 hex characters", id)
 	}
+	pooled := false
+	err := a.down(id, func(p bool) {
+		// A warm member nobody holds is taken first, so that a claim racing this removal fails instead of being handed a lease about to go.
+		// Only a lease with the pool label has a record: any other lease is removed exactly as in v0.2.0.
+		if pooled = p; p {
+			a.takeRecord(id, claimRec{Expires: time.Now().Add(10 * time.Minute).Unix()})
+		}
+	})
+	if err == nil && pooled || err == errNoLease { // a failed rm keeps the record: the lease is still there and still taken
+		a.dropRecord(id)
+	}
+	return err
+}
+
+// down removes the containers of a lease. beforeRm is told whether the lease carries the pool label, once, before anything is removed.
+func (a *App) down(id string, beforeRm func(pooled bool)) error {
 	d := a.cleanup()
-	out, err := d.Run(60*time.Second, "ps", "-a", "--filter", "name=agentbed-"+id+"-", "--format", `{{.Names}}|{{.Label "com.docker.compose.project"}}`)
+	out, err := d.Run(60*time.Second, "ps", "-a", "--filter", "name=agentbed-"+id+"-", "--format", `{{.Names}}|{{.Label "com.docker.compose.project"}}|{{.Label "agentbed.v2.pool"}}`)
 	if err != nil {
 		return err
 	}
 	var names []string
-	compose := false
+	compose, pooled := false, false
 	for f := range strings.FieldsSeq(out) {
-		n, project, _ := strings.Cut(f, "|")
+		n, rest, _ := strings.Cut(f, "|")
+		project, pool, _ := strings.Cut(rest, "|")
 		if strings.HasPrefix(n, "agentbed-"+id+"-") { // the filter is a substring match
 			names = append(names, n)
 			compose = compose || project != ""
+			pooled = pooled || pool != ""
 		}
 	}
 	if len(names) == 0 {
 		return errNoLease
+	}
+	if beforeRm != nil {
+		beforeRm(pooled)
 	}
 	_, err = d.Run(120*time.Second, append([]string{"rm", "-f", "-v"}, names...)...)
 	if err == nil && compose {
@@ -555,6 +641,8 @@ type UpOpts struct {
 	TTL      time.Duration
 	OwnerPID int
 	Wait     time.Duration // how long to wait for capacity
+	Pool     bool          // pool.go: make a warm member (no owner, TTL = how long it may wait), do not claim one
+	WantKey  string        // with Pool: the key the caller counts the member under; another one is errKeyDrift and nothing is made
 }
 
 // SvcInfo is one service of a lease in the JSON `up --json` prints.
@@ -657,6 +745,9 @@ func (a *App) refusal(leases []Lease, weight int) string {
 // usage is the "2 leases (max 12), 800 of 5300 MiB budgeted" text of ls and doctor.
 func (a *App) usage(leases []Lease) string {
 	s := fmt.Sprintf("%d leases (max %d)", len(leases), a.MaxLeases)
+	if n := countPooled(leases); n > 0 {
+		s += fmt.Sprintf(", %d of them pooled", n)
+	}
 	if a.byMemory() {
 		s += fmt.Sprintf(", %d of %d MiB budgeted", budgeted(leases), max(a.VMMiB-vmReserveMiB, 0))
 	}
@@ -666,24 +757,32 @@ func (a *App) usage(leases []Lease) string {
 // checkImages fails, naming every image at once, when a service's image is not in the daemon. Leases never pull: that
 // would hold the admission lock for minutes and fetch whatever a profile names.
 func (a *App) checkImages(p Profile) error {
+	_, err := a.imageIDs(p)
+	return err
+}
+
+// imageIDs is checkImages that also returns the id of every service image (image name to id): the pool key needs them.
+func (a *App) imageIDs(p Profile) (map[string]string, error) {
 	var missing []string
-	seen := map[string]bool{}
+	ids := map[string]string{}
 	for _, s := range p.Svcs {
-		if seen[s.Image] {
+		if _, ok := ids[s.Image]; ok {
 			continue
 		}
-		seen[s.Image] = true
-		if _, err := a.D.Run(30*time.Second, "image", "inspect", "--format", "{{.Id}}", s.Image); err != nil {
+		ids[s.Image] = ""
+		id, err := a.D.Run(30*time.Second, "image", "inspect", "--format", "{{.Id}}", s.Image)
+		if err != nil {
 			if !strings.Contains(err.Error(), "No such image") { // an interrupt, a timeout, a daemon error: not "missing"
-				return wrapErr(err, "checking image %s", s.Image)
+				return nil, wrapErr(err, "checking image %s", s.Image)
 			}
 			missing = append(missing, "  "+a.D.PullHint(s.Image))
 		}
+		ids[s.Image] = id
 	}
 	if len(missing) > 0 {
-		return fmt.Errorf("%d image(s) are not present in %s; run:\n%s", len(missing), a.D.Where(), strings.Join(missing, "\n"))
+		return nil, fmt.Errorf("%d image(s) are not present in %s; run:\n%s", len(missing), a.D.Where(), strings.Join(missing, "\n"))
 	}
-	return nil
+	return ids, nil
 }
 
 // volumeTmpfs lists the paths the image declares as VOLUME that `covered` does not mount: left alone, docker backs each
@@ -802,7 +901,7 @@ func (a *App) hostEnv(env map[string]string) map[string]string {
 }
 
 // admit waits until a lease of `weight` MiB may start. It returns with the admission lock held, and the leases there are.
-func (a *App) admit(weight int, wait time.Duration) (*Lock, []Lease, error) {
+func (a *App) admit(weight int, wait time.Duration, evictWarm bool) (*Lock, []Lease, error) {
 	deadline := time.Now().Add(wait)
 	for {
 		lk, err := LockFile(a.State+"/admit.lock", 2*time.Minute, a.Stop)
@@ -816,6 +915,9 @@ func (a *App) admit(weight int, wait time.Duration) (*Lock, []Lease, error) {
 			return nil, nil, err
 		}
 		why := a.refusal(leases, weight)
+		if why != "" && evictWarm {
+			leases, why = a.evict(leases, weight, why)
+		}
 		if why == "" {
 			return lk, leases, nil
 		}
@@ -852,12 +954,30 @@ func reservePorts(leases []Lease, n int) (used map[int]bool, ports []int, err er
 // upServices creates a lease of the profile's services: golden images, admission, containers, readiness, env.
 func (a *App) upServices(o UpOpts) (*Result, error) {
 	p := o.Profile
-	if err := a.checkImages(p); err != nil {
-		return nil, err
-	}
-	golden, err := a.EnsureGolden(p, o.RepoDir)
+	ids, err := a.imageIDs(p)
 	if err != nil {
 		return nil, err
+	}
+	var golden map[string]string
+	if o.Pool { // a fill never builds a golden image: if it is not there any more, the repository changed since the fill began
+		tags, _, err := a.goldenTags(p, o.RepoDir)
+		if err != nil {
+			return nil, err
+		}
+		if len(tags) > 0 && !a.goldenExist(tags) {
+			return nil, errKeyDrift
+		}
+		golden = tags
+	} else if golden, err = a.EnsureGolden(p, o.RepoDir); err != nil {
+		return nil, err
+	}
+	poolKey := ""
+	if o.Pool {
+		if poolKey = a.poolKey(p, golden, ids); o.WantKey != "" && poolKey != o.WantKey {
+			return nil, errKeyDrift
+		}
+	} else if res, err := a.tryClaim(o, golden, ids); err != nil || res != nil {
+		return res, err
 	}
 	owners, err := a.goldenOwners(p, golden)
 	if err != nil {
@@ -865,7 +985,7 @@ func (a *App) upServices(o UpOpts) (*Result, error) {
 	}
 	extra := a.volumeSets(p, golden)
 	weight := leaseWeightMiB(p)
-	lk, leases, err := a.admit(weight, o.Wait)
+	lk, leases, err := a.admit(weight, o.Wait, !o.Pool) // a warm lease being made never takes another one's place: it is a cache, not a reservation
 	if err != nil {
 		return nil, err
 	}
@@ -900,6 +1020,10 @@ func (a *App) upServices(o UpOpts) (*Result, error) {
 		names[i] = s.Name
 	}
 	lease := Lease{ID: id, Profile: p.Name, Created: now, Expires: now.Add(o.TTL), OwnerPID: o.OwnerPID, Ports: ports, Weight: weight, Want: names}
+	if o.Pool {
+		lease.OwnerPID, lease.PoolKey, lease.PoolBy, lease.PoolDir, lease.Picked = 0, poolKey, a.scope(), checkoutID(o.RepoDir), pickedPorts(p.Svcs)
+		lease.StartBy = lease.Expires // a v0.2.0 binary on the same daemon must not call a paused member faulty
+	}
 	for _, s := range p.Svcs {
 		if _, err := a.D.Run(120*time.Second, runArgs(s, svcContainer(id, s.Name), golden[s.Name], owners[s.Name], lease.labels(s.Name), extra[s.Name])...); err != nil {
 			a.Down(id)

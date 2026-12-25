@@ -18,35 +18,11 @@ import (
 // building them when missing. One build per key at a time: other callers wait, then find the images. A profile
 // without a service that has a golden image (postgres, mysql, generic with snapshot) has none.
 func (a *App) EnsureGolden(p Profile, repo string) (map[string]string, error) {
-	snap := p.snapshotSvcs()
-	tags := map[string]string{}
-	if len(snap) == 0 {
-		return tags, nil
+	tags, key, err := a.goldenTags(p, repo)
+	if err != nil || len(tags) == 0 {
+		return tags, err
 	}
-	ids := map[string]string{}
-	for _, s := range snap {
-		id, err := a.D.ImageID(s.Image)
-		if err != nil {
-			return nil, err
-		}
-		ids[s.Name] = id
-	}
-	key, err := GoldenKey(p, repo, ids)
-	if err != nil {
-		return nil, err
-	}
-	for _, s := range snap {
-		tags[s.Name] = "agentbed-golden/" + p.Name + "/" + s.Name + ":" + key[:12]
-	}
-	all := func() bool { // a set is one unit: a missing member (pruned, half built) means build again
-		for _, t := range tags {
-			if !a.D.ImageExists(t) {
-				return false
-			}
-		}
-		return true
-	}
-	if all() {
+	if a.goldenExist(tags) {
 		return tags, nil
 	}
 	lk, err := LockFile(a.State+"/golden-"+key[:12]+".lock", 20*time.Minute, a.Stop)
@@ -54,7 +30,7 @@ func (a *App) EnsureGolden(p Profile, repo string) (map[string]string, error) {
 		return nil, err
 	}
 	defer lk.Unlock()
-	if all() {
+	if a.goldenExist(tags) {
 		return tags, nil
 	}
 	a.logf("building golden image(s) %s (first use of this migration set)", key[:12])
@@ -64,6 +40,42 @@ func (a *App) EnsureGolden(p Profile, repo string) (map[string]string, error) {
 	}
 	a.logf("golden image(s) built in %.1fs", time.Since(t0).Seconds())
 	return tags, nil
+}
+
+// goldenTags is the golden image tag of each snapshot service for this profile and repo state, and the key they come
+// from. Nothing is built or looked up beyond the image ids and the key paths.
+func (a *App) goldenTags(p Profile, repo string) (tags map[string]string, key string, err error) {
+	snap := p.snapshotSvcs()
+	tags = map[string]string{}
+	if len(snap) == 0 {
+		return tags, "", nil
+	}
+	ids := map[string]string{}
+	for _, s := range snap {
+		id, err := a.D.ImageID(s.Image)
+		if err != nil {
+			return nil, "", err
+		}
+		ids[s.Name] = id
+	}
+	key, err = GoldenKey(p, repo, ids)
+	if err != nil {
+		return nil, "", err
+	}
+	for _, s := range snap {
+		tags[s.Name] = "agentbed-golden/" + p.Name + "/" + s.Name + ":" + key[:12]
+	}
+	return tags, key, nil
+}
+
+// goldenExist: a set is one unit, a missing member (pruned, half built) means it has to be built again.
+func (a *App) goldenExist(tags map[string]string) bool {
+	for _, t := range tags {
+		if !a.D.ImageExists(t) {
+			return false
+		}
+	}
+	return true
 }
 
 // buildArgs is the docker run command of a build container: the engine's own entrypoint, its data directory moved to
