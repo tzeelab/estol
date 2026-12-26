@@ -124,10 +124,8 @@ nav a:hover{color:var(--ink)}
 
 /* the race */
 .race{background:var(--paper-2);border:1px solid var(--rule);border-radius:14px;overflow:hidden;position:relative}
-.race-h{display:flex;justify-content:space-between;align-items:center;gap:16px;padding:14px 14px 14px 22px;border-bottom:1px solid var(--rule)}
+.race-h{padding:20px 22px;border-bottom:1px solid var(--rule)}
 .race-h h2{font-size:1.18rem;letter-spacing:-.012em;line-height:1.25;margin:0;font-weight:700}
-.race-h .btn{height:44px;font-size:.92rem;padding:0 .95em;min-width:104px}
-.race-h svg{fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;width:15px;height:15px}
 .courses{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}
 .course{padding:20px 22px 22px;border-right:1px solid var(--rule);display:flex;flex-direction:column;min-width:0}
 .course:last-child{border-right:0}
@@ -231,7 +229,6 @@ footer{padding:34px 0 44px;background:var(--sand)!important}
 .foot{display:flex;flex-wrap:wrap;gap:22px 48px;justify-content:space-between;align-items:center}
 .foot ul{list-style:none;margin:0;padding:0;display:flex;flex-wrap:wrap;gap:0 26px;font-size:.95rem}
 .foot li a{display:inline-flex;align-items:center;min-height:44px}
-.foot small{flex-basis:100%;color:#B9C6D3;font-size:.82rem;line-height:1.55}
 @media (pointer:coarse){.term-h .copy{height:44px}}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
 @media print{header.top,.art,.chain,.hook,.bed,.anchored,.copy{display:none}}
@@ -388,7 +385,7 @@ footer{padding:34px 0 44px;background:var(--sand)!important}
       <path d="M-106 352q48-30 96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0t96 0V420H-106Z" fill="#0F2C43"/>
     </svg>
     <div class="race" id="race">
-      <div class="race-h"><h2>Five agents start their tests at the same moment.</h2><button class="btn" id="replay" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12a8 8 0 1 0 2.600-5.900M4 4v5h5"/></svg><span>Replay</span></button></div>
+      <div class="race-h"><h2>Five agents start their tests at the same moment.</h2></div>
       <div class="courses">
         <div class="course bad"><h3>One shared stack</h3><p>Everyone at once</p><div class="sea jam" data-course="jam" aria-hidden="true"></div><div class="fig" data-fig="jam">24 of 25</div><p class="out">runs gave wrong results</p></div>
         <div class="course"><h3>One shared stack, with a lock</h3><p>One agent at a time</p><div class="sea" data-course="queue" aria-hidden="true"></div><div class="fig" data-fig="queue">17.7&nbsp;s</div><p class="out">until all five finish</p></div>
@@ -632,7 +629,6 @@ Do not edit .estol.json unless the task is about the profile.</pre>
       <li><a href="https://github.com/tzeelab/estol/blob/main/docs/compose.md">Compose</a></li>
       <li><a href="https://github.com/tzeelab/estol/blob/main/SECURITY.md">Security</a></li>
     </ul>
-    <small>MIT licence. Fonts: Bricolage Grotesque and Martian Mono, SIL Open Font License 1.1. Service names and logos are trademarks of their owners, who are not affiliated with estol.</small>
   </div>
 </footer>
 
@@ -659,7 +655,7 @@ $$('[data-copy]').forEach(function(b){b.addEventListener('click',function(){
 /* ---------- the race: measured totals, drawn pace ---------- */
 (function(){
   var root=$('#race');if(!root)return;
-  var NS='http://www.w3.org/2000/svg',Q=17.70,E=7.59,HIT=2.7;
+  var NS='http://www.w3.org/2000/svg',Q=17.70,E=7.59,HIT=5,FAST=3.7; /* FAST: the 17.7 s play in under five, because nothing on the page can stop them */
   var paceE=[.84,.95,.79,1,.9],jamP=[.5,.62,.56,.66,.52],jamR=[24,-17,8,28,-21];
   var L={},F={};
   ['jam','queue','estol'].forEach(function(k){
@@ -675,7 +671,7 @@ $$('[data-copy]').forEach(function(b){b.addEventListener('click',function(){
   function draw(t){
     var c=clamp(t/HIT),hit=t>=HIT,e=c*c*(3-2*c);
     L.jam.forEach(function(l,i){
-      var shake=hit?Math.max(0,1-(t-HIT)/1.6)*Math.sin(t*34+i*2)*7:0;
+      var shake=hit?Math.max(0,1-(t-HIT)/(1.6*FAST))*Math.sin(t/FAST*34+i*2)*7:0;
       l.style.setProperty('--p',jamP[i]*c);
       l.style.setProperty('--dy',((2-i)*25*e)+'px');
       l.style.setProperty('--rot',(jamR[i]*(hit?1:c*c*c*.3)+shake)+'deg');
@@ -687,19 +683,18 @@ $$('[data-copy]').forEach(function(b){b.addEventListener('click',function(){
     L.estol.forEach(function(l,i){l.style.setProperty('--p',clamp(t/(E*paceE[i])))});
     F.estol.textContent=Math.min(t,E).toFixed(1)+' s';
   }
-  /* one button starts and stops everything that moves: the race and the bottles in the hero */
-  var raf=0,btn=$('#replay'),hero=root.closest('.hero');
-  function stop(t){cancelAnimationFrame(raf);raf=0;hero.classList.remove('sailing');$('span',btn).textContent='Replay';draw(t)}
+  /* plays once, when it comes into view; the bottles in the hero move as long as the race does */
   function run(){
-    var t0=null;hero.classList.add('sailing');$('span',btn).textContent='Stop';
-    (function step(now){
-      if(now!=null){if(t0==null)t0=now;var t=(now-t0)/1000;if(t>=Q){stop(Q);return}draw(t)}
-      raf=requestAnimationFrame(step);
-    })();
+    var t0=null,hero=root.closest('.hero');hero.classList.add('sailing');
+    requestAnimationFrame(function step(now){
+      if(t0==null)t0=now;
+      var t=(now-t0)/1000*FAST;
+      if(t>=Q){hero.classList.remove('sailing');draw(Q);return}
+      draw(t);requestAnimationFrame(step);
+    });
   }
-  btn.addEventListener('click',function(){if(raf)stop(Q);else run()});
   draw(Q);
-  if(!reduce&&'IntersectionObserver' in window){new IntersectionObserver(function(es,o){if(es[0].isIntersecting){o.disconnect();if(!raf)run()}},{threshold:.55}).observe($('.courses',root))}
+  if(!reduce&&'IntersectionObserver' in window){new IntersectionObserver(function(es,o){if(es[0].isIntersecting){o.disconnect();run()}},{threshold:.55}).observe($('.courses',root))}
 })();
 
 /* sections menu on small screens */
