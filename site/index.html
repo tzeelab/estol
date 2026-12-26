@@ -3,17 +3,19 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>estol: a separate test database for each coding agent</title>
-<meta name="description" content="Gives each coding agent's test run its own throw-away Postgres, MySQL or Redis in Docker, with your schema already loaded.">
+<title>estol: isolated test databases for parallel coding agents</title>
+<meta name="description" content="Run Claude Code, Codex or other coding agents in parallel. Each test run gets its own Postgres, MySQL or Redis in Docker, with your schema already loaded.">
+<link rel="canonical" href="https://tzeelab.github.io/estol/">
 <meta name="theme-color" content="#081420">
 <meta property="og:type" content="website">
-<meta property="og:title" content="estol: a separate test database for each coding agent">
-<meta property="og:description" content="Gives each coding agent's test run its own throw-away Postgres, MySQL or Redis in Docker, with your schema already loaded.">
+<meta property="og:title" content="estol: isolated test databases for parallel coding agents">
+<meta property="og:description" content="Run Claude Code, Codex or other coding agents in parallel. Each test run gets its own Postgres, MySQL or Redis in Docker, with your schema already loaded.">
 <meta property="og:image" content="https://tzeelab.github.io/estol/og.png">
 <meta property="og:url" content="https://tzeelab.github.io/estol/">
 <meta property="og:image:alt" content="estol: one bottle per agent. Five agents at once in 7.59 s instead of 17.70 s queued behind a lock.">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:image:alt" content="estol: one bottle per agent. Five agents at once in 7.59 s instead of 17.70 s queued behind a lock.">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "SoftwareApplication", "name": "estol", "description": "Run Claude Code, Codex or other coding agents in parallel. Each test run gets its own Postgres, MySQL or Redis in Docker, with your schema already loaded.", "url": "https://tzeelab.github.io/estol/", "applicationCategory": "DeveloperApplication", "operatingSystem": "macOS, Linux", "license": "https://opensource.org/license/mit", "downloadUrl": "https://github.com/tzeelab/estol/releases", "sameAs": "https://github.com/tzeelab/estol", "image": "https://tzeelab.github.io/estol/og.png", "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}}</script>
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <link rel="preload" href="fonts/BricolageGrotesque-var.woff2" as="font" type="font/woff2" crossorigin>
@@ -364,7 +366,7 @@ footer{padding:34px 0 44px;background:var(--sand)!important}
     <div class="hero-top">
       <div class="hero-copy">
         <h1 id="h1">Every agent gets its own database.</h1>
-        <p class="lede">Coding agents run your tests to check their own work. On one shared database they wait for each other, or break each other's data. estol gives each run its own Postgres or MySQL with your schema loaded, in about half a second, and removes it when the tests finish.</p>
+        <p class="lede">Coding agents run your tests to check their own work. In parallel, on one shared database, they wait for each other or break each other's data. estol gives each run its own Postgres or MySQL with your schema loaded, in about half a second, and removes it when the tests finish.</p>
         <div class="get">
           <div class="install"><code id="inst">go install github.com/tzeelab/estol@latest</code><button class="copy" type="button" data-copy="#inst" aria-label="Copy the install command">Copy</button></div>
           <a class="btn" href="https://github.com/tzeelab/estol"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-github"/></svg>Star on GitHub</a>
@@ -418,7 +420,7 @@ footer{padding:34px 0 44px;background:var(--sand)!important}
     <h2 id="w-h">What goes wrong on a shared database</h2>
     <div>
       <p>One agent's tests drop a table while another agent is reading it. The second agent sees a failure its change didn't cause, and starts fixing code that was fine.</p>
-      <p>A lock prevents that, but then the agents queue for slow tests. Separate checkouts don't help either: the compose file fixes the ports and container names, so a second stack can't start.</p>
+      <p>A lock prevents that, but then the agents queue for slow tests. Separate git worktrees don't help either: the compose file fixes the ports and container names, so a second stack can't start.</p>
     </div>
   </div>
 </section>
@@ -543,7 +545,7 @@ postgres://admin:admin@127.0.0.1:35006/app?sslmode=disable
   <div class="wrap grid">
     <div>
       <h2 id="a-h">Add this to CLAUDE.md or AGENTS.md</h2>
-      <p class="lede">Works with any agent that can run a shell command.</p>
+      <p class="lede">Claude Code, Codex or any other agent that can run a shell command can use it.</p>
     </div>
     <div class="term"><div class="term-h">CLAUDE.md<button class="copy" type="button" data-copy="#claude" aria-label="Copy the CLAUDE.md section">Copy</button></div>
 <pre id="claude">Run integration and e2e tests through estol, never against fixed ports or a shared database:

@@ -15,7 +15,7 @@
   <a href="#documentation">Docs</a>
 </p>
 
-Run several coding agents on one repository without them breaking each other's tests. Put `estol run --` in front of your test command, and that run gets its own throw-away databases:
+Run several coding agents in parallel on one repository without them breaking each other's tests. A git worktree gives each agent its own files, but not its own database. Put `estol run --` in front of your test command, and that run gets its own throw-away databases:
 
 ```sh
 estol run -- go test ./...
