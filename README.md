@@ -203,7 +203,7 @@ What stays is the start of the service itself: under a second for MongoDB, 6 to 
 
 ### Want them ready before you ask?
 
-New in v0.3.0. estol can start leases ahead of time and pause them. The next `estol up` or `estol run` takes one instead of starting from scratch:
+estol can start leases ahead of time and pause them. The next `estol up` or `estol run` takes one instead of starting from scratch:
 
 ```sh
 estol pool fill -n 2
