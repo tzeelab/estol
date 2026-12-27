@@ -19,5 +19,5 @@ jobs:
           ESTOL_DOCKER_HOST: unix:///var/run/docker.sock   # the test of `run --pool` starts the binary and needs the daemon named
       - name: too many skips
         run: |
-          # five heavy tests (kafka twice: the advertised port and the warm lease of a port-0 service, rabbitmq, mongo, elasticsearch) are skipped on purpose because their images are not pulled
-          n=$(grep -c -- '--- SKIP' out.txt || true); echo "skipped: $n"; [ "$n" -le 5 ]
+          # six heavy tests (kafka three times: the advertised port, the warm lease of a port-0 service and a snapshot on a port estol picks; rabbitmq, mongo, elasticsearch) are skipped on purpose because their images are not pulled
+          n=$(grep -c -- '--- SKIP' out.txt || true); echo "skipped: $n"; [ "$n" -le 6 ]
