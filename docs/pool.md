@@ -42,7 +42,7 @@ The claim is a file in the state directory (`claims/`) created exclusively, then
 
 ## What a warm lease costs
 
-A paused warm lease holds its memory: the data of the services stays in the VM's RAM (tmpfs) and so do their processes. It also holds a slot of the lease limit and its share of the memory budget, as a running lease does, so a pool of N is N leases for `estol ls` and for the cap. What a paused warm lease measured on the VM of `bench/pool_bench.sh` is in [benchmarks.md](benchmarks.md#warm-leases), against the budget estol reserves for it.
+A paused warm lease holds its memory: the data of the services stays in the VM's RAM (tmpfs) and so do their processes. It also holds a slot of the lease limit and its share of the memory budget, as a running lease does, so a pool of N is N leases for `estol ls` and for the cap. What a paused warm lease measured on the VM of `bench/pool_bench.sh` is in [benchmarks.md](benchmarks.md#warm-leases), against the budget estol reserves for it. That budget is worked out from the memory limits of the services, not from what they hold, so a warm lease with a lot of data can hold more than its share: 861 MiB against 457 MiB for MySQL with 60 tables of 10000 rows ([benchmarks.md](benchmarks.md#with-data-loaded-schema-and-fixtures)).
 
 When the VM is full, a cold start does not fail while a warm lease could make room: `up` and `run` remove unclaimed warm leases, oldest first, until the new lease fits. A pool is therefore a cache, not a reservation. A fill leaves one slot free for that reason, and a warm lease being made never takes another warm lease's place: when the VM filled up meanwhile, the fill fails with "no capacity" and the next refill tries again.
 
