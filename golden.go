@@ -100,7 +100,11 @@ func genericBuildArgs(s Svc, name, expires string, volumes []string) []string {
 	run := []string{"run", "-d", "--pull", "never", "--name", name, "--memory", s.Memory, "--label", lRole + "=build", "--label", lExpires + "=" + expires,
 		"-v", name + ":" + s.Snapshot}
 	for _, cp := range s.cports() {
-		run = append(run, "-p", "127.0.0.1::"+strconv.Itoa(cp.Port))
+		if s.picked[cp.Name] { // a port the profile leaves to estol: the host port is the container port, as in a lease (Kafka advertises it)
+			run = append(run, "-p", fmt.Sprintf("127.0.0.1:%d:%d", cp.Port, cp.Port))
+		} else {
+			run = append(run, "-p", "127.0.0.1::"+strconv.Itoa(cp.Port))
+		}
 	}
 	for _, v := range append(append([]string{}, s.Tmpfs...), volumes...) {
 		run = append(run, "--tmpfs", v)
@@ -222,6 +226,38 @@ func (a *App) buildGolden(p Profile, repo, key string, tags map[string]string) e
 	}
 	removeAll()
 	defer removeAll()
+	// A port the profile leaves to estol (0) is picked for the build container too: free on the host and not held by a lease,
+	// and the admission lock is kept until the containers run, so that no lease picks the same one meanwhile. A lease usually
+	// gets another number (the build is removed, so by chance it can be the same): a service with such a port has to start from
+	// its data on another port (its advertised address is not kept in it, or is replaced at start).
+	// Note: build containers are not in reservePorts, so once the lock is released only the bind test of freePort keeps a
+	// concurrent pick away from a build's port (about 1 in 8000 per pick if the forwarder of the VM binds late; the later
+	// docker run then fails loudly with "port is already allocated"). Record the build's ports in a label if that ever shows.
+	var portLock *Lock // Unlock of nil is a no-op, and of a lock already released
+	defer func() { portLock.Unlock() }()
+	if slices.ContainsFunc(snap, Svc.picksPorts) {
+		var err error
+		if portLock, err = LockFile(a.State+"/admit.lock", 2*time.Minute, a.Stop); err != nil {
+			return err
+		}
+		leases, _, err := a.List()
+		if err != nil {
+			return err
+		}
+		used, _, err := reservePorts(leases, 0)
+		if err != nil {
+			return err
+		}
+		for i, s := range snap {
+			if snap[i], err = s.resolve(func() (int, error) {
+				q, err := freePort(used)
+				used[q] = true
+				return q, err
+			}); err != nil {
+				return err
+			}
+		}
+	}
 	expires := strconv.FormatInt(time.Now().Add(45*time.Minute).Unix(), 10) // longer than the steps below add up to
 	for _, s := range snap {
 		covered := append(append([]string{}, s.Tmpfs...), s.dataDir())
@@ -236,6 +272,7 @@ func (a *App) buildGolden(p Profile, repo, key string, tags map[string]string) e
 			return wrapErr(err, "service %s", s.Name)
 		}
 	}
+	portLock.Unlock() // the build containers run and hold their ports
 	hp := map[string]map[int]int{}
 	for _, s := range snap {
 		m, err := a.servicePorts(s, bname(s))
@@ -267,7 +304,16 @@ func (a *App) buildGolden(p Profile, repo, key string, tags map[string]string) e
 		}
 	}
 	if len(p.Migrate) > 0 {
-		env, err := p.Expand(leaseValues(p, "build", hp, nil)) // services without a snapshot and all {portN} are empty here
+		q := p // with the ports picked for the build containers: {kafka_addr} and the like are theirs
+		q.Svcs = slices.Clone(p.Svcs)
+		for i, s := range q.Svcs {
+			for _, r := range snap {
+				if r.Name == s.Name {
+					q.Svcs[i] = r
+				}
+			}
+		}
+		env, err := q.Expand(leaseValues(q, "build", hp, nil)) // services without a snapshot and all {portN} are empty here
 		if err != nil {
 			return err
 		}

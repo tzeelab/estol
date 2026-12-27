@@ -17,7 +17,7 @@
 # For Kafka the lease is then used with the Kafka tools in the lease container: a write of 100 records (kafka-producer-perf-test), the first 100 records of partition 0 read back
 # (kafka-console-consumer; they are loaded data in the load arm and restored data in the other two), and the new records of the partition that took most of them read back; the end offsets of
 # t0 must grow by exactly 100 in sum. The three calls are timed and reported (each includes the start of a JVM); one that does not do what it should is counted as wrong data.
-# Kafka runs on a FIXED port, KPORT: estol refuses `snapshot` for a service whose port it picks (port 0), so examples/kafka.json, which the profile is made from, cannot be snapshotted as it is.
+# Kafka runs on a FIXED port, KPORT: estol v0.3.0 and earlier refused `snapshot` for a service whose port it picks (port 0), and examples/kafka.json, which the profile is made from, has one; later builds accept it, and this script keeps the fixed port so that its numbers stay comparable.
 # A fixed container port gets a random port on the host, so a client on the host cannot reach the address the broker advertises: the load, the check and the use of the lease run in the lease
 # container (`docker exec`), and the golden build's `migrate` command, which runs on the host, loads the broker with `docker exec` into the build container, which it finds by name (there must
 # be exactly one build container of a service called kafka on the daemon). The load arm keeps the log directory on a tmpfs at /tmp/kafka-logs (KAFKA_LOG_DIRS, no size set), the snapshot and
@@ -96,7 +96,7 @@ case $SVC in
 import json, sys
 ex, pd, pl, name, port, size = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]), int(sys.argv[6])
 svc = json.load(open(ex))["services"]["kafka"]
-svc["ports"] = {"main": port}   # a fixed port: a snapshot is refused for a port that estol picks
+svc["ports"] = {"main": port}   # a fixed port, as in the numbers published with v0.3.0, which refused a snapshot for a port that estol picks
 svc["env"].update({"KAFKA_LISTENERS": "PLAINTEXT://:%d,CONTROLLER://:9093" % port, "KAFKA_ADVERTISED_LISTENERS": "PLAINTEXT://127.0.0.1:%d" % port})
 svc["ready_cmd"] = ["/opt/kafka/bin/kafka-broker-api-versions.sh", "--bootstrap-server", "localhost:%d" % port]
 load = {"name": name + "-load", "services": {"kafka": dict(svc, tmpfs=["/tmp/kafka-logs"], env=dict(svc["env"], KAFKA_LOG_DIRS="/tmp/kafka-logs"))}}

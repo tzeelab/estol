@@ -45,7 +45,7 @@ const (
 	vWeight   = "agentbed.v2.weight"   // MiB the lease is budgeted (leaseWeightMiB); leases of older binaries have none
 	vStartBy  = "agentbed.v2.start_by" // unix seconds: until then a container that does not run yet is no fault (compose leases)
 	vPool     = "agentbed.v2.pool"     // pool.go: the key of the profile a warm, paused member of the pool was made for
-	vPicked   = "agentbed.v2.picked"   // pool.go: the host ports estol picked for the member, in the order Svc.resolve asked for them
+	vPicked   = "agentbed.v2.picked"   // the host ports estol picked for the lease, in the order Svc.resolve asked for them (pool.go replays them on a claim, Reset on a reset)
 	vPoolBy   = "agentbed.v2.pool_by"  // pool.go: which state dir made the member: only that one claims, evicts or removes it (its records live there)
 	vPoolDir  = "agentbed.v2.pool_dir" // pool.go: which checkout (repo dir) the member was made for: a drain, and the replacement of members of an older fixture state, stay in it
 )
@@ -117,7 +117,7 @@ type Lease struct {
 	PoolBy   string // pool.go: id of the state dir that made it
 	PoolDir  string // pool.go: id of the checkout it was made for
 	Foreign  bool   // pool.go: made by another state dir: this one neither claims nor removes it, whatever state it is in (set by List)
-	Picked   []int  // pool.go: the host ports estol picked for it
+	Picked   []int  // the host ports estol picked for its services (a port the profile leaves to estol: 0)
 	Claimed  bool   // pool.go: a claim record exists; it decides OwnerPID, Expires and StartBy
 }
 
@@ -336,9 +336,9 @@ func (l Lease) labels(svc string) []string {
 	}
 	if l.PoolKey != "" && !l.Claimed { // a claimed lease is an ordinary lease: Reset must not make it a member again
 		out = append(out, vPool+"="+l.PoolKey, vPoolBy+"="+l.PoolBy, vPoolDir+"="+l.PoolDir)
-		if len(l.Picked) > 0 {
-			out = append(out, vPicked+"="+joinInts(l.Picked))
-		}
+	}
+	if len(l.Picked) > 0 { // of every lease: a claim and a reset start the services with the same ports again
+		out = append(out, vPicked+"="+joinInts(l.Picked))
 	}
 	return out
 }
@@ -530,13 +530,21 @@ func (a *App) Reset(p Profile, repo, id string, names []string) ([]string, error
 		if l.Profile != p.Name {
 			return nil, nil, fmt.Errorf("lease %s is of profile %q, not %q (--profile says which file; run reset in the repository that made the lease)", id, l.Profile, p.Name)
 		}
+		q := p // the profile with the ports estol picked for this lease, where a service with a golden image leaves one to estol
+		if slices.ContainsFunc(p.snapshotSvcs(), Svc.picksPorts) {
+			svcs, err := replayPicked(p.Svcs, l.Picked)
+			if err != nil {
+				return nil, nil, fmt.Errorf("lease %s: %v (made by an older version, or with another profile): down and up", id, err)
+			}
+			q.Svcs = svcs
+		}
 		var todo []Svc
 		if len(names) == 0 {
-			todo = p.snapshotSvcs()
+			todo = q.snapshotSvcs()
 		}
 		for _, n := range names {
 			found := false
-			for _, s := range p.snapshotSvcs() {
+			for _, s := range q.snapshotSvcs() {
 				if s.Name == n {
 					todo, found = append(todo, s), true
 				}
@@ -1019,9 +1027,11 @@ func (a *App) upServices(o UpOpts) (*Result, error) {
 	for i, s := range p.Svcs {
 		names[i] = s.Name
 	}
-	lease := Lease{ID: id, Profile: p.Name, Created: now, Expires: now.Add(o.TTL), OwnerPID: o.OwnerPID, Ports: ports, Weight: weight, Want: names}
+	// Picked: the ports estol picked for the services, kept by every lease: a warm lease is claimed with them, and a reset of a
+	// service with a golden image starts it on the same ones
+	lease := Lease{ID: id, Profile: p.Name, Created: now, Expires: now.Add(o.TTL), OwnerPID: o.OwnerPID, Ports: ports, Weight: weight, Want: names, Picked: pickedPorts(p.Svcs)}
 	if o.Pool {
-		lease.OwnerPID, lease.PoolKey, lease.PoolBy, lease.PoolDir, lease.Picked = 0, poolKey, a.scope(), checkoutID(o.RepoDir), pickedPorts(p.Svcs)
+		lease.OwnerPID, lease.PoolKey, lease.PoolBy, lease.PoolDir = 0, poolKey, a.scope(), checkoutID(o.RepoDir)
 		lease.StartBy = lease.Expires // a v0.2.0 binary on the same daemon must not call a paused member faulty
 	}
 	for _, s := range p.Svcs {

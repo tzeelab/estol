@@ -725,8 +725,10 @@ func TestParsePSNewAndOlderLeases(t *testing.T) {
 		t.Fatalf("a member keeps its pool labels: %s", lab)
 	}
 	d.Claimed = true
-	if lab := strings.Join(d.labels("db"), " "); strings.Contains(lab, vPool) || strings.Contains(lab, vPicked) || strings.Contains(lab, vPoolBy) || strings.Contains(lab, vPoolDir) {
+	if lab := strings.Join(d.labels("db"), " "); strings.Contains(lab, vPool) || strings.Contains(lab, vPoolBy) || strings.Contains(lab, vPoolDir) {
 		t.Fatalf("a claimed lease is an ordinary lease and must not be re-created as a member: %s", lab)
+	} else if !strings.Contains(lab, vPicked+"=41051") { // but it keeps the ports it was made with: a reset starts its services on them again
+		t.Fatalf("a claimed lease keeps the ports estol picked for it: %s", lab)
 	}
 }
 
@@ -1221,7 +1223,7 @@ func TestGenericSnapshotProfile(t *testing.T) {
 		`{"name":"x","services":{"c":{"kind":"redis","snapshot":"/data"}}}`:                                                                     "snapshot does not apply to kind redis",
 		`{"name":"x","services":{"g":{"kind":"generic","image":"m:1","ports":{"a":1},"snapshot":"data"}}}`:                                      "absolute path",
 		`{"name":"x","services":{"g":{"kind":"generic","image":"m:1","ports":{"a":1},"snapshot":"/"}}}`:                                         "absolute path",
-		`{"name":"x","services":{"g":{"kind":"generic","image":"m:1","ports":{"a":0},"snapshot":"/data"}}}`:                                     "port \"a\" is 0",
+		`{"name":"x","services":{"g":{"kind":"generic","image":"m:1","ports":{"a":0},"snapshot":"/data"}}}`:                                     "", // estol picks the port: the data must start on another
 		`{"name":"x","services":{"g":{"kind":"generic","image":"m:1","ports":{"a":1},"snapshot":"/data","tmpfs":["/data/sub"]}}}`:               "snapshot directory",
 		`{"name":"x","key_paths":["a"],"migrate":[["x"]],"services":{"g":{"kind":"generic","image":"m:1","ports":{"a":1}}}}`:                    "needs a service with a golden image",
 		`{"name":"x","key_paths":["a"],"migrate":[["x"]],"services":{"g":{"kind":"generic","image":"m:1","ports":{"a":1},"snapshot":"/data"}}}`: "",
@@ -1284,6 +1286,79 @@ func TestGenericBuildArgs(t *testing.T) {
 	}
 	if strings.Contains(got, "--entrypoint") {
 		t.Errorf("the build runs the image's own entrypoint: %s", got)
+	}
+}
+
+// A service with a golden image and a port estol picks (Kafka advertises it): the build container gets one port, published on the
+// same number, and the service starts with it; a fixed port stays published on a host port docker chooses.
+func TestGenericBuildArgsWithAPickedPort(t *testing.T) {
+	d := t.TempDir()
+	p := loadJSON(t, d, `{"name":"x","services":{"kafka":{"kind":"generic","image":"k:1","memory":"1g","ports":{"main":0,"ctl":9093},"ready_port":"main","snapshot":"/data",
+		"env":{"ADV":"PLAINTEXT://{self_host}:{self_main_port}"},"command":["--port={self_main_port}"]}},"env":{"K":"{kafka_addr}"}}`)
+	s := p.Svcs[0]
+	if !s.picksPorts() || !s.snapshot() {
+		t.Fatalf("a snapshot service may leave a port to estol: picks %v snapshot %v", s.picksPorts(), s.snapshot())
+	}
+	n := 43000
+	r, err := s.resolve(func() (int, error) { n++; return n, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Join(genericBuildArgs(r, "agentbed-build-k-kafka", "99", nil), " ")
+	for _, want := range []string{"-p 127.0.0.1:43001:43001", "-p 127.0.0.1::9093", "-e ADV=PLAINTEXT://127.0.0.1:43001", "k:1 --port=43001"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("%q missing from %s", want, got)
+		}
+	}
+	if strings.Contains(got, "::0") || strings.Contains(got, "=0") {
+		t.Errorf("the build must not see the port 0: %s", got)
+	}
+	// the migrate command of the build sees the address of the build container
+	rp := p
+	rp.Svcs = []Svc{r}
+	env, err := rp.Expand(leaseValues(rp, "build", map[string]map[int]int{"kafka": {43001: 43001, 9093: 40007}}, nil))
+	if err != nil || env["K"] != "127.0.0.1:43001" {
+		t.Fatalf("%v %v", env, err)
+	}
+}
+
+// What a lease picked is what Reset and a claim start the services with again.
+func TestReplayPicked(t *testing.T) {
+	d := t.TempDir()
+	p := loadJSON(t, d, `{"name":"x","services":{"kafka":{"kind":"generic","image":"k:1","ports":{"main":0,"admin":0},"ready_port":"main","snapshot":"/data"},
+		"kv":{"kind":"generic","image":"e:1","ports":{"http":0,"fixed":9999},"ready_port":"http"},"c":{"kind":"redis"}}}`)
+	n := 41000
+	var made []Svc
+	for _, s := range p.Svcs {
+		r, err := s.resolve(func() (int, error) { n++; return n, nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		made = append(made, r)
+	}
+	picked := pickedPorts(made)
+	got, err := replayPicked(p.Svcs, picked)
+	if err != nil || len(got) != len(made) {
+		t.Fatalf("%v %v", got, err)
+	}
+	for i := range made {
+		for name, port := range made[i].Ports {
+			if got[i].Ports[name] != port || got[i].picked[name] != made[i].picked[name] {
+				t.Errorf("%s.%s: replay %d (picked %v), made %d (picked %v)", made[i].Name, name, got[i].Ports[name], got[i].picked[name], port, made[i].picked[name])
+			}
+		}
+	}
+	for _, short := range [][]int{nil, picked[:len(picked)-1]} {
+		if _, err := replayPicked(p.Svcs, short); err == nil || !strings.Contains(err.Error(), "does not say all the ports it picked") {
+			t.Errorf("a lease that did not keep all its ports (%v) must be refused: %v", short, err)
+		}
+	}
+	for _, s := range p.Svcs {
+		if s.Kind == "redis" {
+			if got, err := replayPicked([]Svc{s}, nil); err != nil || got[0].Kind != "redis" {
+				t.Errorf("a service with nothing to pick needs nothing: %v %v", got, err)
+			}
+		}
 	}
 }
 

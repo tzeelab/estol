@@ -135,6 +135,16 @@ func portOrder(ports map[string]int) []string {
 	return names
 }
 
+// picksPorts says whether the profile leaves a port of the service to estol (0).
+func (s Svc) picksPorts() bool {
+	for _, p := range s.Ports {
+		if p == 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // resolve gives a copy of the service in which every port declared as 0 is a number from pick: the container listens
 // on that port and docker publishes it on the same host port. For services that must put their own published address in
 // their configuration (Kafka's advertised listener). Services without such ports are returned as they are.
@@ -366,11 +376,6 @@ func (s Svc) validate() error {
 	for _, t := range s.Tmpfs {
 		if strings.TrimRight(t, "/") == strings.TrimRight(s.Snapshot, "/") || strings.HasPrefix(t, s.Snapshot+"/") || strings.HasPrefix(t, s.Snapshot+":") {
 			return w("tmpfs %q lies in the snapshot directory %q, which estol mounts itself", t, s.Snapshot)
-		}
-	}
-	for n, p := range s.Ports {
-		if p == 0 {
-			return w("port %q is 0 (estol picks it): a service whose address is part of its data cannot have a snapshot", n)
 		}
 	}
 	return nil

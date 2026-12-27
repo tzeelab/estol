@@ -897,6 +897,193 @@ func TestDockerGenericSnapshotSeedAndReset(t *testing.T) {
 	}
 }
 
+// A generic service with a golden image and a port estol picks (0): the golden image is built with the port picked for the build
+// container, the leases start from its data on ports of their own, and so do a reset and a claim of a warm lease. Redis serves on the
+// port it is told ({self_main_port}).
+func TestDockerSnapshotServiceOnAPortEstolPicks(t *testing.T) {
+	a := testApp(t, 4)
+	if !a.D.ImageExists("redis:7-alpine") {
+		t.Skip("redis:7-alpine is not present: " + a.D.PullHint("redis:7-alpine"))
+	}
+	seed := `echo "$KV_PORT" > buildport.txt; perl -MIO::Socket::INET -e '$s=IO::Socket::INET->new("127.0.0.1:$ENV{KV_PORT}") or die "connect"; print $s "SET k one\r\nSAVE\r\n"; $x=<$s>; $y=<$s>; die "reply $x $y" unless $y=~/^\+OK/'`
+	sb, _ := json.Marshal(seed)
+	p, repo := repoWith(t, `{"name":"selftest","services":{
+		"kv":{"kind":"generic","image":"redis:7-alpine","ports":{"main":0},"snapshot":"/data","command":["redis-server","--port","{self_main_port}","--appendonly","no"]}},
+		"migrate":[["sh","-c",`+string(sb)+`]],"key_paths":["testdata"],"env":{"KV_PORT":"{kv_port}"}}`)
+	res := make([]*Result, 2)
+	errs := make([]error, 2)
+	var wg sync.WaitGroup
+	for i := range res {
+		wg.Go(func() {
+			res[i], errs[i] = a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: time.Hour, OwnerPID: os.Getpid()})
+		})
+	}
+	wg.Wait()
+	for i, e := range errs {
+		if e != nil {
+			t.Fatalf("lease %d: %v", i, e)
+		}
+	}
+	b, _ := os.ReadFile(filepath.Join(repo, "buildport.txt"))
+	buildPort := strings.TrimSpace(string(b))
+	port := func(r *Result) int { return r.Services["kv"].Ports["main"] }
+	get := func(r *Result) string {
+		t.Helper()
+		out, err := a.D.Run(30*time.Second, "exec", "agentbed-"+r.ID+"-kv", "redis-cli", "-p", strconv.Itoa(port(r)), "get", "k")
+		if err != nil {
+			t.Fatalf("lease %s: %v", r.ID, err)
+		}
+		return out
+	}
+	// the two leases have ports of their own, so at least one of them is not the build's (a lease may get the build's number by chance)
+	if buildPort == "" || port(res[0]) == port(res[1]) {
+		t.Fatalf("the two leases have ports %d and %d, the build %q", port(res[0]), port(res[1]), buildPort)
+	}
+	for _, r := range res {
+		if r.Env["KV_PORT"] != strconv.Itoa(port(r)) || !tcpReady(r.Services["kv"].Addr) || get(r) != "one" {
+			t.Fatalf("lease %s: env %v services %+v value %q", r.ID, r.Env, r.Services, get(r))
+		}
+	}
+	t.Logf("build port %s, lease ports %d and %d", buildPort, port(res[0]), port(res[1]))
+
+	// a reset puts the golden data back, on the same port
+	kv := "agentbed-" + res[0].ID + "-kv"
+	if _, err := a.D.Run(30*time.Second, "exec", kv, "redis-cli", "-p", strconv.Itoa(port(res[0])), "set", "k", "changed"); err != nil {
+		t.Fatal(err)
+	}
+	if done, err := a.Reset(p, repo, res[0].ID, nil); err != nil || len(done) != 1 {
+		t.Fatalf("reset: %v %v", done, err)
+	}
+	l, _ := a.Find(res[0].ID)
+	if got := get(res[0]); got != "one" || l == nil || l.Svc["kv"] == nil || l.Svc["kv"].Ports[port(res[0])] != port(res[0]) || !tcpReady(res[0].Services["kv"].Addr) {
+		t.Errorf("reset: value %q, lease %+v", got, l)
+	}
+	if got := get(res[1]); got != "one" {
+		t.Errorf("the other lease: %q", got)
+	}
+
+	// a warm lease is made with ports of its own and claimed with them
+	if err := a.Down(res[1].ID); err != nil {
+		t.Fatal(err)
+	}
+	member := fillN(t, a, p, repo, 1)[0]
+	c, err := a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: time.Hour, OwnerPID: os.Getpid()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.ID != member || !tcpReady(c.Services["kv"].Addr) || c.Env["KV_PORT"] != strconv.Itoa(port(c)) || get(c) != "one" {
+		t.Errorf("claim of %s: %+v env %v value %q", member, c, c.Env, get(c))
+	}
+
+	// a claimed lease can be reset too: it keeps the ports it was made with (the label of the picked ports stays on it)
+	if _, err := a.D.Run(30*time.Second, "exec", "agentbed-"+c.ID+"-kv", "redis-cli", "-p", strconv.Itoa(port(c)), "set", "k", "changed"); err != nil {
+		t.Fatal(err)
+	}
+	if done, err := a.Reset(p, repo, c.ID, nil); err != nil || len(done) != 1 {
+		t.Fatalf("reset of the claimed lease: %v %v", done, err)
+	}
+	if l, _ := a.Find(c.ID); l == nil || l.Svc["kv"] == nil || l.Svc["kv"].Ports[port(c)] != port(c) || len(l.Picked) != 1 || l.Picked[0] != port(c) || get(c) != "one" || !tcpReady(c.Services["kv"].Addr) {
+		t.Errorf("reset of the claimed lease: value %q, lease %+v", get(c), l)
+	}
+}
+
+// Kafka with a golden image and a port estol picks: a topic with records is in the golden image, two leases run from it at the same time, each
+// advertising its own port, which is not the one the data was written with (at least one of them), and the data is the same in both
+// until one of them changes it. A reset starts the broker on its port again, and a warm lease is claimed with the port it was made with.
+func TestDockerKafkaSnapshotOnAPortEstolPicks(t *testing.T) {
+	const img = "apache/kafka:3.9.0"
+	a := testApp(t, 4)
+	if !a.D.ImageExists(img) {
+		t.Skipf("%s is not present: %s", img, a.D.PullHint(img))
+	}
+	kafka := func(script string, args ...string) (string, error) { // a client of the VM's host network: it reaches the port the broker advertises
+		return a.D.Run(180*time.Second, append([]string{"run", "--rm", "--pull", "never", "--network", "host", img, "/opt/kafka/bin/" + script}, args...)...)
+	}
+	seed := `set -e; echo "$KAFKA_BROKERS" > buildaddr.txt
+docker run --rm --pull never --network host ` + img + ` /opt/kafka/bin/kafka-topics.sh --bootstrap-server "$KAFKA_BROKERS" --create --topic t1 --partitions 1 >/dev/null
+docker run --rm --pull never --network host ` + img + ` /opt/kafka/bin/kafka-producer-perf-test.sh --topic t1 --num-records 1000 --record-size 100 --throughput -1 --producer-props bootstrap.servers="$KAFKA_BROKERS" >/dev/null`
+	sb, _ := json.Marshal(seed)
+	p, repo := repoWith(t, `{"name":"selftest","services":{"kafka":{"kind":"generic","image":"`+img+`","memory":"1g","ports":{"main":0},"ready_timeout":120,"snapshot":"/var/lib/kafka/data",
+		"env":{"KAFKA_NODE_ID":"1","KAFKA_PROCESS_ROLES":"broker,controller","KAFKA_LISTENERS":"PLAINTEXT://:{self_main_port},CONTROLLER://:9093",
+			"KAFKA_ADVERTISED_LISTENERS":"PLAINTEXT://{self_host}:{self_main_port}","KAFKA_CONTROLLER_LISTENER_NAMES":"CONTROLLER",
+			"KAFKA_LISTENER_SECURITY_PROTOCOL_MAP":"CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT","KAFKA_CONTROLLER_QUORUM_VOTERS":"1@localhost:9093",
+			"KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR":"1","KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR":"1","KAFKA_TRANSACTION_STATE_LOG_MIN_ISR":"1",
+			"KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS":"0","KAFKA_HEAP_OPTS":"-Xms256m -Xmx400m","KAFKA_LOG_DIRS":"/var/lib/kafka/data"},
+		"ready_cmd":["/opt/kafka/bin/kafka-broker-api-versions.sh","--bootstrap-server","localhost:{self_main_port}"]}},
+		"migrate":[["sh","-c",`+string(sb)+`]],"key_paths":["testdata"],"env":{"KAFKA_BROKERS":"{kafka_addr}"}}`)
+	res := make([]*Result, 2)
+	errs := make([]error, 2)
+	var wg sync.WaitGroup
+	for i := range res {
+		wg.Go(func() {
+			res[i], errs[i] = a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: time.Hour, OwnerPID: os.Getpid()})
+		})
+	}
+	wg.Wait()
+	for i, e := range errs {
+		if e != nil {
+			t.Fatalf("lease %d: %v", i, e)
+		}
+	}
+	b, _ := os.ReadFile(filepath.Join(repo, "buildaddr.txt"))
+	buildAddr := strings.TrimSpace(string(b))
+	addr := func(r *Result) string { return r.Services["kafka"].Addr }
+	// the end offset of partition 0 of t1, read by a client on the host network of the VM through the address the broker advertises
+	end := func(r *Result) string {
+		t.Helper()
+		out, err := kafka("kafka-get-offsets.sh", "--bootstrap-server", addr(r), "--topic", "t1")
+		if err != nil {
+			t.Fatalf("lease %s on %s: %v", r.ID, addr(r), err)
+		}
+		return strings.TrimSpace(out)
+	}
+	if buildAddr == "" || addr(res[0]) == addr(res[1]) { // so at least one of them is not the build's
+		t.Fatalf("the two leases have addresses %s and %s, the build %q", addr(res[0]), addr(res[1]), buildAddr)
+	}
+	for _, r := range res {
+		if r.Env["KAFKA_BROKERS"] != addr(r) || !tcpReady(addr(r)) {
+			t.Fatalf("lease %s: env %v services %+v", r.ID, r.Env, r.Services)
+		}
+		if got := end(r); got != "t1:0:1000" {
+			t.Fatalf("lease %s on %s: the end offset is %q, want t1:0:1000", r.ID, addr(r), got)
+		}
+	}
+	t.Logf("build %s, leases %s and %s", buildAddr, addr(res[0]), addr(res[1]))
+
+	// a write to one lease stays in it
+	if _, err := kafka("kafka-producer-perf-test.sh", "--topic", "t1", "--num-records", "10", "--record-size", "100", "--throughput", "-1", "--producer-props", "bootstrap.servers="+addr(res[0])); err != nil {
+		t.Fatal(err)
+	}
+	if got := end(res[0]); got != "t1:0:1010" {
+		t.Errorf("after 10 more records: %q", got)
+	}
+	if got := end(res[1]); got != "t1:0:1000" {
+		t.Errorf("the other lease must not see them: %q", got)
+	}
+	// a reset puts the golden data back, on the same port
+	if done, err := a.Reset(p, repo, res[0].ID, nil); err != nil || len(done) != 1 {
+		t.Fatalf("reset: %v %v", done, err)
+	}
+	if got := end(res[0]); got != "t1:0:1000" || !tcpReady(addr(res[0])) {
+		t.Errorf("after reset: %q", got)
+	}
+	// a warm lease is made with a port of its own and claimed with it
+	if err := a.Down(res[1].ID); err != nil {
+		t.Fatal(err)
+	}
+	member := fillN(t, a, p, repo, 1)[0]
+	c, err := a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: time.Hour, OwnerPID: os.Getpid()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.ID != member || c.Env["KAFKA_BROKERS"] != addr(c) {
+		t.Fatalf("claim of %s: %+v env %v", member, c, c.Env)
+	}
+	if got := end(c); got != "t1:0:1000" {
+		t.Errorf("claimed lease: %q", got)
+	}
+}
+
 // A snapshot path that holds no data (not the data directory of the service) is an error at build time, not a lease that
 // starts empty without saying so.
 func TestDockerGenericSnapshotOfAnEmptyDirectory(t *testing.T) {

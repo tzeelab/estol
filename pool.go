@@ -402,6 +402,27 @@ func (a *App) poolKey(p Profile, golden, imageIDs map[string]string) string {
 	return hex.EncodeToString(sum[:])[:16]
 }
 
+// replayPicked gives the services as a lease was made: the host ports estol picked for it (Lease.Picked, in the order
+// Svc.resolve asked for them) are used again, not picked again. svcs must be the profile's services before ports were picked.
+func replayPicked(svcs []Svc, picked []int) ([]Svc, error) {
+	next := 0
+	out := make([]Svc, len(svcs))
+	for i, s := range svcs {
+		r, err := s.resolve(func() (int, error) {
+			if next >= len(picked) {
+				return 0, fmt.Errorf("the lease does not say all the ports it picked")
+			}
+			next++
+			return picked[next-1], nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		out[i] = r
+	}
+	return out, nil
+}
+
 // pickedPorts are the host ports estol picked for resolved services, in the order Svc.resolve asked for them.
 func pickedPorts(svcs []Svc) []int {
 	var out []int
@@ -491,24 +512,10 @@ func (a *App) tryClaim(o UpOpts, golden, imageIDs map[string]string) (*Result, e
 			thawedHook(l)
 		}
 		// the services as the member was made: the host ports estol picked for it are replayed, not picked again
-		next, svcs := 0, make([]Svc, len(p.Svcs))
-		for i, s := range p.Svcs {
-			r, err := s.resolve(func() (int, error) {
-				if next >= len(l.Picked) {
-					return 0, fmt.Errorf("pooled lease %s does not say all the ports it picked", l.ID)
-				}
-				next++
-				return l.Picked[next-1], nil
-			})
-			if err != nil {
-				a.logf("%v; removing it", err)
-				a.Down(l.ID)
-				svcs = nil
-				break
-			}
-			svcs[i] = r
-		}
-		if svcs == nil {
+		svcs, err := replayPicked(p.Svcs, l.Picked)
+		if err != nil {
+			a.logf("pooled lease %s: %v; removing it", l.ID, err)
+			a.Down(l.ID)
 			continue
 		}
 		p.Svcs = svcs
