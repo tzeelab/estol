@@ -1,29 +1,46 @@
 #!/usr/bin/env bash
-# A schema and a fixture in the service, three ways: Postgres and MySQL with 60 tables, Kafka with a topic of messages. For each row:
-#   load   `estol up` of a profile with no data, then the schema and the fixture (or the topic and its messages) loaded in the lease through `docker exec`; time of up + load,
-#   snap   `estol golden` (first use, the golden image is removed before each build), then `estol up` of the profile whose golden image holds the data; time of up,
-#   claim  `estol pool fill`, the warm lease waits POOL_AGE seconds, `estol up` takes it (docs/pool.md); time of up.
-# Usage: services_schema.sh [N=5]    env: ROWS ("pg1k pg10k my1k my10k kafka100k kafka1m"), AB (estol binary, default ./estol), the daemon as in daemon.sh,
-#   G (3: golden builds timed), POOL_AGE (125), POOL_BATCH (3 warm leases made at once for Postgres and MySQL, 1 for Kafka), HOST_MIN_FREE (25: stop when the host has less memory free, macOS),
-#   SQL_MEM (memory limit of the Postgres or MySQL service; the kind's own by default, 1g for the MySQL row with 10000 rows: its load fills the 320 MiB tmpfs of a 512m lease),
-#   TABLES (60), KPORT (41092). ROW=name runs one row.
-# Rows: pg1k pg10k: Postgres 16, TABLES tables of 1000 or 10000 rows; my1k my10k: the same in MySQL 8.4; kafka100k kafka1m: apache/kafka:3.9.0, one topic t0 of 3 partitions
-# with 100000 or 1000000 records of 200 bytes. The SQL data is made by schema_gen.py (a key, a parent key as a foreign key to t0, a name, an amount, a timestamp, a text, two
-# secondary indexes per table; INSERT statements of 500 rows, as a dump or a fixture file has them). N rounds are timed, after a round 0 that is not reported.
-# After every `up` and every claim the data is checked, and the check is not in the time: SQL, the number of tables and the rows of t0 and of the last table; Kafka, the sum
-# of the end offsets of t0. For Kafka the lease is then used the way a client would: a write of 100 records (kafka-producer-perf-test), the first 100 records of partition 0 read
-# back (kafka-console-consumer, they come from the restored data), the new records read back; the three calls are timed and reported, and any that does not do what it should is counted as wrong.
-# Kafka runs on a FIXED port: estol refuses `snapshot` for a service whose port it picks (port 0), so examples/kafka.json cannot be snapshotted. A fixed container port gets a random
-# port on the host, so a client on the host cannot reach the address the broker advertises: the load, the check and the use of the lease all run in the lease container (`docker exec`),
-# and the golden build's `migrate` runs in the build container, which it finds by name (it must be the only one: one run at a time per daemon). The load arm keeps the log directory on a
-# tmpfs at the image's /tmp/kafka-logs, the snapshot and claim arms on the snapshot's tmpfs at /var/lib/kafka/data.
-# One run at a time per daemon: the cleanup removes every container of the profiles bench-schema-<row> and bench-schema-<row>-load and their golden images. The three arms of a row run one after
-# the other, not interleaved. Needs postgres:16-alpine, mysql:8.4 and apache/kafka:3.9.0 in the daemon (nothing is pulled), perl, python3 and git on the host. Exit 0 only when the row ran to the
-# end, no check found other data, no claim missed a warm lease and, where it can be told (macOS), the host did not sleep.
+# A schema and a fixture in the service, three ways, for Postgres and MySQL (60 tables) and Kafka (one topic of records). For each row:
+#   load   `estol up` of a profile with no data, then the schema and the fixture (or the topic and its records) loaded in the lease through `docker exec`; time of up + load,
+#   snap   `estol golden` (first use: the golden image is removed before each build), then `estol up` of the profile whose golden image holds the data; time of up,
+#   claim  `estol pool fill`, the warm lease waits at least POOL_AGE seconds, `estol up` takes it (docs/pool.md); time of up. It needs the golden image of the snap arm.
+# Usage: services_schema.sh [N=5]    env: ROWS ("pg1k pg10k my1k my10k kafka100k kafka1m", one process per row), ROW (one row), AB (estol binary, default ./estol), the daemon as in daemon.sh,
+#   G (3: golden builds timed), POOL_AGE (125), POOL_BATCH (warm leases made one after the other and waited for together: 3 for Postgres and MySQL, 1 for Kafka),
+#   HOST_MIN_FREE (25: the row stops, and exits 1, when memory_pressure reports less than this percentage of memory free; macOS only, there is no check elsewhere),
+#   SQL_MEM (memory limit of the Postgres or MySQL service, in both profiles of a row; by default the one estol gives the kind, 768m for Postgres and 512m for MySQL; the row my10k
+#   defaults to 1g: at 512m its load stopped with ERROR 1114, "The table t21 is full", and a 512m lease has a tmpfs of 320 MiB, its memory minus 192 MiB; how full it was is not known),
+#   TABLES (60), KPORT (41092).
+# Rows: pg1k, pg10k: Postgres 16 with TABLES tables of 1000 or 10000 rows; my1k, my10k: the same in MySQL 8.4; kafka100k, kafka1m: apache/kafka:3.9.0 with one topic t0 of 3 partitions and
+# 100000 or 1000000 records of 200 bytes. The SQL data is made by schema_gen.py: per table a key, a parent key (a foreign key to t0), a name, an amount, a timestamp, a text payload and two
+# secondary indexes, written as INSERT statements of 500 rows in one transaction. N rounds are timed, after a round 0 that is not reported. For Postgres and MySQL the empty database of the
+# load arm is itself restored from estol's golden image of an empty schema, which is built in round 0.
+# After every `up` and every claim the data is checked, and the check is not in the time: SQL, the number of tables and the rows of t0 and of the last table; Kafka, the sum of the end offsets of t0.
+# For Kafka the lease is then used with the Kafka tools in the lease container: a write of 100 records (kafka-producer-perf-test), the first 100 records of partition 0 read back
+# (kafka-console-consumer; they are loaded data in the load arm and restored data in the other two), and the new records of the partition that took most of them read back; the end offsets of
+# t0 must grow by exactly 100 in sum. The three calls are timed and reported (each includes the start of a JVM); one that does not do what it should is counted as wrong data.
+# Kafka runs on a FIXED port, KPORT: estol refuses `snapshot` for a service whose port it picks (port 0), so examples/kafka.json, which the profile is made from, cannot be snapshotted as it is.
+# A fixed container port gets a random port on the host, so a client on the host cannot reach the address the broker advertises: the load, the check and the use of the lease run in the lease
+# container (`docker exec`), and the golden build's `migrate` command, which runs on the host, loads the broker with `docker exec` into the build container, which it finds by name (there must
+# be exactly one build container of a service called kafka on the daemon). The load arm keeps the log directory on a tmpfs at /tmp/kafka-logs (KAFKA_LOG_DIRS, no size set), the snapshot and
+# claim arms on the snapshot's tmpfs at /var/lib/kafka/data (the memory of the service minus 192 MiB), so the arms differ in more than where the data comes from.
+# Reported: the times above, the golden build, one `pool fill`, the memory a paused warm lease holds (docker stats) against its budget in `estol ls`, the check, and how many claims got a warm
+# lease. The first batch of the claim arm is the warm-up for the `pool fill` and memory lines, so with POOL_BATCH=3 they have n=3 for N=5.
+# One run at a time per daemon: the timings need a quiet daemon, the Kafka migrate looks for its build container by name, and the cleanup removes every lease and warm lease of the profiles
+# bench-schema-<row> and bench-schema-<row>-load (found by their profile label) and their golden images; a build container left by a killed golden build is not removed by it. The three arms
+# of a row run one after the other, not interleaved. Needs postgres:16-alpine, mysql:8.4 and apache/kafka:3.9.0 in the daemon (nothing is pulled), perl, python3 and git on the host.
+# Exit 0 only when the row ran to the end (no failed `up`, load or golden build, no stop for low host memory), every check found the data it should and, for Kafka, every use of the lease worked,
+# every claim got a warm lease and, where it can be told (macOS), the host did not sleep. Exit 2: an unknown row, a bad N, a container of the row's profiles already there, or data that could
+# not be made, or a daemon that does not answer. Without ROW the exit is 1 if any row failed.
 set -u
+export LC_ALL=C; umask 077   # C: awk, perl and uptime print numbers with a point; 077: the profile files are not readable by others
 N=${1:-5}; HERE=$(cd "$(dirname "$0")" && pwd)
-if [ -z "${ROW:-}" ]; then   # no ROW: every row of ROWS, one process each
-  rc=0; for r in ${ROWS:-pg1k pg10k my1k my10k kafka100k kafka1m}; do ROW=$r bash "$0" "$N" || rc=1; done; exit $rc
+case $N in ''|*[!0-9]*|0*) echo "N must be a positive number" >&2; exit 2;; esac
+if [ -z "${ROW:-}" ]; then   # no ROW: every row of ROWS, one process each; a signal goes on to the row that runs
+  rc=0; child=
+  trap 'trap "" TERM HUP INT; [ -z "$child" ] || { pkill -TERM -P $child 2>/dev/null; kill -TERM $child 2>/dev/null; wait $child 2>/dev/null; }; exit 143' TERM HUP INT
+  for r in ${ROWS:-pg1k pg10k my1k my10k kafka100k kafka1m}; do
+    ROW=$r "${BASH:-bash}" "$0" "$N" & child=$!; wait $child; s=$?; child=
+    [ $s -eq 143 ] && exit 143; [ $s -eq 0 ] || rc=1
+  done; exit $rc
 fi
 . "$HERE/daemon.sh"
 G=${G:-3}; AGE=${POOL_AGE:-125}; HOST_MIN_FREE=${HOST_MIN_FREE:-25}; TABLES=${TABLES:-60}; KPORT=${KPORT:-41092}; K=100
@@ -34,15 +51,20 @@ case $ROW in
   *) echo "unknown row $ROW" >&2; exit 2;;
 esac
 KT=/opt/kafka/bin; P=bench-schema-$ROW
+for p in $P $P-load; do   # a container of these profiles is another run or a leftover of one: the cleanup would remove it
+  found=$(docker ps -aq --filter "label=agentbed.v2.profile=$p" 2>&1) || { echo "docker does not answer: $found" >&2; exit 2; }
+  [ -z "$found" ] || { echo "a container of the profile $p exists: another run, or a leftover of one; remove it first" >&2; exit 2; }
+done
+if [ $SVC = kafka ] && docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qE '^agentbed-build-[0-9a-f]+-kafka$'; then echo "a build container of a kafka service exists: the migrate command needs to be the only one" >&2; exit 2; fi
 if [ $SVC = kafka ]; then WANT=$SIZE; CONT=kafka; else WANT="$TABLES $SIZE $SIZE"; CONT=db; fi
 tmp=$(mktemp -d) || exit 2; repo=$tmp/repo; mkdir -p $repo/fx; git -C $repo init -q
 PD=$tmp/data.json; PL=$tmp/load.json; S_LOAD=$tmp/s-load; S_SNAP=$tmp/s-snap; S_POOL=$tmp/s-pool; mkdir -p $S_LOAD $S_SNAP $S_POOL
-STATUS=0; ABORT=0; SLEPT=0; BAD=0; ID=
+STATUS=0; ABORT=0; SLEPT=0; BAD=0; ID=; UW=0; UR=0; UN=0; UOK=0
 now() { perl -MTime::HiRes=time -e 'printf "%.6f\n", time'; }
 sleepsec() { python3 -I -c 'import time; print(round(time.clock_gettime(time.CLOCK_MONOTONIC_RAW) - time.clock_gettime(time.CLOCK_UPTIME_RAW), 1))' 2>/dev/null || echo 0; }   # seconds the host slept (macOS); 0 where the clock does not exist
 slept_since() { awk -v a="$1" -v b="$(sleepsec)" 'BEGIN{print (b-a > 0.5) ? 1 : 0}'; }
-med() { sort -n | awk '{a[NR]=$1} END {m = (NR % 2) ? a[(NR+1)/2] : (a[NR/2] + a[NR/2+1]) / 2; printf "n=%d min=%.2f median=%.2f max=%.2f", NR, a[1], m, a[NR]}'; }
-medl() { if [ $# -eq 0 ]; then printf 'n=0'; else printf '%s\n' "$@" | med; fi; }   # the arguments: bash 3.2 stops on an empty array under set -u, so the caller writes ${a[@]+"${a[@]}"}
+med() { sort -n | awk '{a[NR]=$1} END {if (NR == 0) {printf "n=0"; exit} m = (NR % 2) ? a[(NR+1)/2] : (a[NR/2] + a[NR/2+1]) / 2; printf "n=%d min=%.2f median=%.2f max=%.2f", NR, a[1], m, a[NR]}'; }
+medl() { if [ $# -eq 0 ]; then printf 'n=0'; else printf '%s\n' "$@" | awk NF | med; fi; }   # the arguments: bash 3.2 stops on an empty array under set -u, so the caller writes ${a[@]+"${a[@]}"}
 round2() { perl -e "printf '%.2f', $2 - $1"; }
 sum2() { perl -e "printf '%.2f', ($2 - $1) + ($4 - $3)"; }   # two intervals: what lies between them (reading the id of the lease) is in neither
 E() { local st=$1; shift; ESTOL_STATE="$st" "$AB" "$@"; }
@@ -80,7 +102,7 @@ svc["ready_cmd"] = ["/opt/kafka/bin/kafka-broker-api-versions.sh", "--bootstrap-
 load = {"name": name + "-load", "services": {"kafka": dict(svc, tmpfs=["/tmp/kafka-logs"], env=dict(svc["env"], KAFKA_LOG_DIRS="/tmp/kafka-logs"))}}
 dsvc = dict(svc, snapshot="/var/lib/kafka/data", env=dict(svc["env"], KAFKA_LOG_DIRS="/var/lib/kafka/data"))
 # the migrate command loads the broker from inside its build container (named agentbed-build-<key>-kafka, the only one)
-cmd = ("c=$(docker ps --format '{{.Names}}' | grep -E '^agentbed-build-[0-9a-f]+-kafka$'); [ $(printf '%%s\\n' \"$c\" | wc -l) -eq 1 ] && [ -n \"$c\" ] && "
+cmd = ("c=$(docker ps --format '{{.Names}}' | grep -E '^agentbed-build-[0-9a-f]+-kafka$'); [ $(printf '%%s\\n' \"$c\" | wc -l) -eq 1 ] && [ -n \"$c\" ] || { echo 'migrate: want exactly one build container of a kafka service' >&2; exit 1; }; "
        "docker exec $c sh -c '/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:%d --create --topic t0 --partitions 3 && "
        "/opt/kafka/bin/kafka-producer-perf-test.sh --topic t0 --num-records %d --record-size 200 --throughput -1 --producer-props bootstrap.servers=localhost:%d'") % (port, size, port)
 json.dump(load, open(pl, "w"))
@@ -114,19 +136,20 @@ use_kafka() {  # container -> "write read_old read_new" in seconds, then "ok" or
   offsets $c > $tmp/off.before
   t0=$(now); docker exec $c $KT/kafka-producer-perf-test.sh --topic t0 --num-records $K --record-size 200 --throughput -1 --producer-props bootstrap.servers=localhost:$KPORT >/dev/null 2>&1 || why="write failed"; t1=$(now)
   offsets $c > $tmp/off.after
-  set -- $(awk -F: 'NR==FNR {b[$2]=$3; next} {d=$3-b[$2]; s+=d; if (d > m) {m = d; p = $2; o = b[$2]}} END {print s+0, p+0, o+0, m+0}' $tmp/off.before $tmp/off.after)
+  [ "$(wc -l < $tmp/off.before | tr -d ' ')" = 3 ] && [ "$(wc -l < $tmp/off.after | tr -d ' ')" = 3 ] || why="${why:+$why; }end offsets unreadable"
+  set -- $(awk -F: 'FILENAME == ARGV[1] {b[$2]=$3; next} {d=$3-b[$2]; s+=d; if (d > m) {m = d; p = $2; o = b[$2]}} END {print s+0, p+0, o+0, m+0}' $tmp/off.before $tmp/off.after)
   inc=$1; part=$2; from=$3; cnt=$4
-  [ "$inc" = "$K" ] || why="$why end offsets grew by $inc, want $K"
+  [ "$inc" = "$K" ] || why="${why:+$why; }end offsets grew by $inc, want $K"
   t2=$(now); r1=$(docker exec $c $KT/kafka-console-consumer.sh --bootstrap-server localhost:$KPORT --topic t0 --partition 0 --offset 0 --max-messages $K --timeout-ms 20000 2>/dev/null | wc -l | tr -d ' '); t3=$(now)
-  [ "$r1" = "$K" ] || why="$why read $r1 of the first $K records"
-  r2=$(docker exec $c $KT/kafka-console-consumer.sh --bootstrap-server localhost:$KPORT --topic t0 --partition $part --offset $from --max-messages $cnt --timeout-ms 20000 2>/dev/null | wc -l | tr -d ' '); t4=$(now)
-  [ "$r2" = "$cnt" ] && [ "$cnt" -gt 0 ] || why="$why read $r2 of the $cnt new records"
+  [ "$r1" = "$K" ] || why="${why:+$why; }read $r1 of the first $K records"
+  r2=0; [ "$cnt" -gt 0 ] && r2=$(docker exec $c $KT/kafka-console-consumer.sh --bootstrap-server localhost:$KPORT --topic t0 --partition $part --offset $from --max-messages $cnt --timeout-ms 20000 2>/dev/null | wc -l | tr -d ' '); t4=$(now)
+  { [ "$cnt" -gt 0 ] && [ "$r2" = "$cnt" ]; } || why="${why:+$why; }read $r2 of the $cnt new records of partition $part"
   echo "$(round2 $t0 $t1) $(round2 $t2 $t3) $(round2 $t3 $t4) ${why:-ok}"
 }
-use_one() {  # arm container round -> adds to the lists wl rl nl when the round is counted; counts what went wrong
+use_one() {  # container: uses the lease and counts what went wrong; the times are left in UW UR UN, UOK=1 when everything worked
   local u; u=$(use_kafka "$1"); set -- $u
-  case "$4" in ok) ;; *) nbad=$((nbad+1)); echo "  $ARM round $RND: the use of the lease went wrong: ${u#* * * }";; esac
-  [ "$RND" -gt 0 ] && { wl+=("$1"); rl+=("$2"); nl+=("$3"); }
+  UW=${1:-0}; UR=${2:-0}; UN=${3:-0}; UOK=0
+  if [ "${4:-}" = ok ]; then UOK=1; else nbad=$((nbad+1)); echo "  $ARM round $RND: the use of the lease went wrong: ${u#* * * }"; fi
 }
 
 echo "== estol schema and fixture, row $ROW $(date -u +%FT%TZ), n=$N, G=$G, age=${AGE}s, batch=$B, binary $("$AB" version | head -1), sql memory ${SQL_MEM:-default}, host free $(host_free)%, load $(loadavg)"
@@ -147,7 +170,7 @@ for RND in $(seq 0 "$N"); do
   [ $SVC = kafka ] && use_one "$c"
   E $S_LOAD down $ID >/dev/null 2>&1; ID=
   if [ "$(slept_since $z)" = 1 ]; then SLEPT=$((SLEPT+1)); echo "  load round $RND: THE HOST SLEPT"; continue; fi
-  if [ "$RND" -gt 0 ]; then ups+=("$(round2 $t0 $t1)"); lds+=("$(round2 $t1b $t2)"); tots+=("$(sum2 $t0 $t1 $t1b $t2)"); chs+=("$(round2 $tc0 $tc1)"); fi
+  if [ "$RND" -gt 0 ]; then ups+=("$(round2 $t0 $t1)"); lds+=("$(round2 $t1b $t2)"); tots+=("$(sum2 $t0 $t1 $t1b $t2)"); chs+=("$(round2 $tc0 $tc1)"); [ $SVC = kafka ] && [ "$UOK" = 1 ] && { wl+=("$UW"); rl+=("$UR"); nl+=("$UN"); }; fi
 done
 echo "   load arm: estol up, no data:        $(medl ${ups[@]+"${ups[@]}"})   runs: ${ups[*]-}"
 echo "             the load:                 $(medl ${lds[@]+"${lds[@]}"})   runs: ${lds[*]-}"
@@ -184,7 +207,7 @@ if [ "$STATUS" = 0 ] && [ "$ABORT" = 0 ]; then for RND in $(seq 0 "$N"); do
   [ $SVC = kafka ] && use_one "$c"
   E $S_SNAP down $ID >/dev/null 2>&1; ID=
   if [ "$(slept_since $z)" = 1 ]; then SLEPT=$((SLEPT+1)); echo "  snap round $RND: THE HOST SLEPT"; continue; fi
-  if [ "$RND" -gt 0 ]; then ups+=("$(round2 $t0 $t1)"); chs+=("$(round2 $tc0 $tc1)"); fi
+  if [ "$RND" -gt 0 ]; then ups+=("$(round2 $t0 $t1)"); chs+=("$(round2 $tc0 $tc1)"); [ $SVC = kafka ] && [ "$UOK" = 1 ] && { wl+=("$UW"); rl+=("$UR"); nl+=("$UN"); }; fi
 done; fi
 echo "   snapshot arm: estol up:             $(medl ${ups[@]+"${ups[@]}"})   runs: ${ups[*]-}"
 echo "             the check (not in it):    $(medl ${chs[@]+"${chs[@]}"})   runs: ${chs[*]-}"
@@ -211,7 +234,7 @@ if [ "$STATUS" = 0 ] && [ "$ABORT" = 0 ]; then
       [ "$made" -gt 0 ] && fl+=("$(round2 $t0 $t1)")
     done
     members=" $(echo "$line" | awk -v k="$b" '{for (i = NF - k + 1; i <= NF; i++) printf "%s ", $i}')"
-    sleep "$AGE"
+    sleep "$AGE" & wait $!   # a signal ends the wait at once
     if [ "$made" -gt 0 ]; then for id in $members; do mm+=("$(mem_of "$id")"); bg+=("$(budget_of "$id")"); done; fi
     for k in $(seq 1 "$b"); do
       RND=$((made + k - 1))   # the very first claim (round 0) is the warm-up
@@ -222,7 +245,7 @@ if [ "$STATUS" = 0 ] && [ "$ABORT" = 0 ]; then
       [ $SVC = kafka ] && use_one "$c"
       nclaims=$((nclaims+1)); case "$members" in *" $ID "*) fromp=$((fromp+1));; esac   # every claim, the warm-up too
       E $S_POOL down $ID >/dev/null 2>&1; ID=
-      if [ "$RND" -gt 0 ]; then cl+=("$(round2 $t0 $t1)"); chs+=("$(round2 $tc0 $tc1)"); fi
+      if [ "$RND" -gt 0 ]; then cl+=("$(round2 $t0 $t1)"); chs+=("$(round2 $tc0 $tc1)"); [ $SVC = kafka ] && [ "$UOK" = 1 ] && { wl+=("$UW"); rl+=("$UR"); nl+=("$UN"); }; fi
     done
     E $S_POOL pool drain --profile $PD >/dev/null 2>&1
     if [ "$(slept_since $z)" = 1 ]; then SLEPT=$((SLEPT+1)); echo "  claim batch from $((made+1)): THE HOST SLEPT"; fi
@@ -246,5 +269,5 @@ SL=$(awk -v a="$SLEEP_ROW0" -v b="$(sleepsec)" 'BEGIN{print b-a}')
 if awk -v x="$SL" 'BEGIN{exit !(x>0.5)}'; then SLEPT=$((SLEPT+1)); echo "THE HOST SLEPT ${SL} s during this row"; fi
 [ "$SLEPT" = 0 ] && [ "$BAD" = 0 ] && [ "$ABORT" = 0 ] || STATUS=1
 echo "   row $ROW: $([ $STATUS = 0 ] && echo ok || echo FAILED) (wrong data $BAD, rounds with a sleep $SLEPT, host slept ${SL} s), load average at the end $(loadavg)"
-echo "daemon after: $(docker ps -aq | wc -l | tr -d ' ') containers, $(docker volume ls -q | wc -l | tr -d ' ') volumes"
+echo "daemon after: $(docker ps -aq | wc -l | tr -d ' ') containers, $(docker volume ls -q | wc -l | tr -d ' ') volumes (all, not only of this row)"
 exit $STATUS
