@@ -25,7 +25,8 @@ import (
 // does not see these containers and cannot take them for broken leases. Golden build containers keep agentbed.role=build
 // and agentbed.expires, which both versions read. A lease of an older version is still listed (and reaped) here.
 const (
-	lRole    = "agentbed.role" // build; pg | redis on leases of older versions
+	lRole    = "agentbed.role"     // build; pg | redis on leases of older versions
+	lDataMiB = "agentbed.data_mib" // label of a golden image: the MiB of data it holds (written by the build, read to budget a lease); images of v0.3.0 have none
 	lLease   = "agentbed.lease"
 	lExpires = "agentbed.expires" // unix seconds
 	lOwner   = "agentbed.owner"
@@ -121,7 +122,7 @@ type Lease struct {
 	Claimed  bool   // pool.go: a claim record exists; it decides OwnerPID, Expires and StartBy
 }
 
-var portMapRe = regexp.MustCompile(`127\.0\.0\.1:(\d+)->(\d+)/tcp`)
+var portMapRe = regexp.MustCompile(`127\.0\.0\.1:(\d+)(?:-(\d+))?->(\d+)(?:-(\d+))?/tcp`)
 
 const psFields = 25 // the fields of psFmt, parsePS reads exactly that many
 
@@ -171,7 +172,8 @@ func parsePS(out string) (leases []Lease, builds []Lease) {
 		// a lease container made from a golden image inherits the image's labels (agentbed.role=build of the container it
 		// was committed from) unless it overrides them: the v2 lease label decides first
 		if role == "build" && f[11] == "" {
-			builds = append(builds, Lease{ID: name, Expires: unixTime(f[3])})
+			// the host ports it publishes count as taken: the build of a service with a port 0 publishes the one estol picked
+			builds = append(builds, Lease{ID: name, Expires: unixTime(f[3]), Svc: map[string]*SvcState{"build": {State: f[9], Ports: portMap(f[10])}}})
 			continue
 		}
 		var id, svc, prof, owner, created, expires, ports, services string
@@ -231,11 +233,7 @@ func parsePS(out string) (leases []Lease, builds []Lease) {
 		if len(l.Want) == 0 && services != "" {
 			l.Want = strings.Split(services, ",")
 		}
-		st := &SvcState{State: f[9], Ports: map[int]int{}}
-		for _, mm := range portMapRe.FindAllStringSubmatch(f[10], -1) {
-			st.Ports[atoi(mm[2])] = atoi(mm[1])
-		}
-		l.Svc[svc] = st
+		l.Svc[svc] = &SvcState{State: f[9], Ports: portMap(f[10])}
 	}
 	for _, l := range m {
 		if l.Legacy && len(l.Want) == 0 { // only the redis container is left: the lease is broken
@@ -245,6 +243,19 @@ func parsePS(out string) (leases []Lease, builds []Lease) {
 	}
 	slices.SortFunc(leases, func(a, b Lease) int { return strings.Compare(a.ID, b.ID) })
 	return leases, builds
+}
+
+// portMap reads the {{.Ports}} text of docker ps ("127.0.0.1:41001->5432/tcp, ...") as container port -> host port. Docker
+// writes consecutive ports that map to ranges ("127.0.0.1:41001-41002->41001-41002/tcp"), which are expanded here.
+func portMap(text string) map[int]int {
+	m := map[int]int{}
+	for _, mm := range portMapRe.FindAllStringSubmatch(text, -1) {
+		host, cont := atoi(mm[1]), atoi(mm[3])
+		for k := 0; k <= max(atoi(mm[2])-host, atoi(mm[4])-cont, 0); k++ {
+			m[cont+k] = host + k
+		}
+	}
+	return m
 }
 
 // problem is the first service of the lease that is missing or not running, "" when all run.
@@ -908,42 +919,44 @@ func (a *App) hostEnv(env map[string]string) map[string]string {
 	return out
 }
 
-// admit waits until a lease of `weight` MiB may start. It returns with the admission lock held, and the leases there are.
-func (a *App) admit(weight int, wait time.Duration, evictWarm bool) (*Lock, []Lease, error) {
+// admit waits until a lease of `weight` MiB may start. It returns with the admission lock held, the leases there are and the
+// golden builds in progress (they hold host ports too).
+func (a *App) admit(weight int, wait time.Duration, evictWarm bool) (*Lock, []Lease, []Lease, error) {
 	deadline := time.Now().Add(wait)
 	for {
 		lk, err := LockFile(a.State+"/admit.lock", 2*time.Minute, a.Stop)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		a.Reap(time.Now()) // every pass: a waiter frees what died or expired while it waited
-		leases, _, err := a.List()
+		leases, builds, err := a.List()
 		if err != nil {
 			lk.Unlock()
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		why := a.refusal(leases, weight)
 		if why != "" && evictWarm {
 			leases, why = a.evict(leases, weight, why)
 		}
 		if why == "" {
-			return lk, leases, nil
+			return lk, leases, builds, nil
 		}
 		lk.Unlock()
 		if a.stopped() {
-			return nil, nil, errInterrupted
+			return nil, nil, nil, errInterrupted
 		}
 		if time.Now().After(deadline) {
-			return nil, nil, fmt.Errorf("no capacity: %s (estol ls shows who holds them; wait with --wait, or estol gc)%s", why, a.MaxNote)
+			return nil, nil, nil, fmt.Errorf("no capacity: %s (estol ls shows who holds them; wait with --wait, or estol gc)%s", why, a.MaxNote)
 		}
 		time.Sleep(2 * time.Second)
 	}
 }
 
-// reservePorts picks n free host ports for the agent's servers. used holds every port the leases have, and the new ones.
-func reservePorts(leases []Lease, n int) (used map[int]bool, ports []int, err error) {
+// reservePorts picks n free host ports for the agent's servers. used holds every port the leases and the golden builds have,
+// and the new ones.
+func reservePorts(leases, builds []Lease, n int) (used map[int]bool, ports []int, err error) {
 	used = map[int]bool{}
-	for _, l := range leases {
+	for _, l := range slices.Concat(leases, builds) {
 		for _, q := range append(l.hostPorts(), l.Ports...) {
 			used[q] = true
 		}
@@ -992,13 +1005,13 @@ func (a *App) upServices(o UpOpts) (*Result, error) {
 		return nil, err
 	}
 	extra := a.volumeSets(p, golden)
-	weight := leaseWeightMiB(p)
-	lk, leases, err := a.admit(weight, o.Wait, !o.Pool) // a warm lease being made never takes another one's place: it is a cache, not a reservation
+	weight := leaseWeightWithData(p, a.goldenDataMiB(p, golden))
+	lk, leases, builds, err := a.admit(weight, o.Wait, !o.Pool) // a warm lease being made never takes another one's place: it is a cache, not a reservation
 	if err != nil {
 		return nil, err
 	}
 	defer lk.Unlock() // a no-op once unlocked below
-	used, ports, err := reservePorts(leases, p.Ports)
+	used, ports, err := reservePorts(leases, builds, p.Ports)
 	if err != nil {
 		return nil, err
 	}
@@ -1199,6 +1212,20 @@ func (a *App) ready(s Svc, name string, hp map[int]int) error {
 	return tcpProbe("127.0.0.1:" + strconv.Itoa(hp[cp]))
 }
 
+// missingProbeCommand is true when a probe failed because docker exec found no such command in the container (exit status 127), which no
+// amount of waiting fixes: kind postgres and kind mysql run pg_isready and mysql there, and an image of that kind may not ship them
+// (mariadb:11 has mariadb and no mysql).
+func missingProbeCommand(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "exit status 127")
+}
+
+func sqlProbeCommand(kind string) string {
+	if kind == "mysql" {
+		return "mysql"
+	}
+	return "pg_isready"
+}
+
 // waitReady polls until the service answers, its container stops, the timeout passes, the user interrupts or abort closes.
 func (a *App) waitReady(s Svc, name string, hp map[int]int, timeout time.Duration, abort <-chan struct{}) error {
 	start := time.Now()
@@ -1223,6 +1250,8 @@ func (a *App) waitReady(s Svc, name string, hp map[int]int, timeout time.Duratio
 			hint := ""
 			if s.Kind == "generic" {
 				hint = "; raise ready_timeout if it is only slow"
+			} else if missingProbeCommand(last) {
+				hint = "; exit status 127 means the image has no `" + sqlProbeCommand(s.Kind) + "` command, which kind " + s.Kind + " runs in the container"
 			}
 			return fmt.Errorf("service %s (%s, %s) not ready after %s%s; last probe: %v%s", s.Name, s.Kind, s.Image, timeout, hint, last, a.diagnose(name))
 		}

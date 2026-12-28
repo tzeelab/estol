@@ -141,21 +141,38 @@ func stoppedCleanly(kind, st string) bool {
 
 // copyData copies the stopped service's data directory to /golden in a container of the same image (so that the image
 // committed from it has the service's own files around the data). It returns the owner of the directory, which the
-// lease runs the service as, and refuses a directory without files (a wrong `snapshot` path) and one that will not fit.
-func (a *App) copyData(s Svc, build string) (string, error) {
+// lease runs the service as and the size of the data in MiB, and refuses a directory without files (a wrong `snapshot`
+// path) and one that will not fit.
+func (a *App) copyData(s Svc, build string) (owner string, sizeMiB int, err error) {
 	out, err := a.D.Run(15*time.Minute, "run", "--pull", "never", "--name", build+"-copy", "--user", "0", "--entrypoint", "sh",
 		"--memory", s.Memory, "--pids-limit", "256", "--network", "none",
 		"--label", lRole+"=build", "--label", lExpires+"="+strconv.FormatInt(time.Now().Add(45*time.Minute).Unix(), 10),
 		"-v", build+":/src:ro", s.Image, "-c", copyScript, "copy", strconv.Itoa(tmpfsMiB(s.Memory)*1024))
 	if err != nil {
-		return "", wrapErr(err, "service %s: copying %s (the image needs sh, ls, du, cut, stat, mkdir and cp)", s.Name, s.Snapshot)
+		return "", 0, wrapErr(err, "service %s: copying %s (the image needs sh, ls, du, cut, stat, mkdir and cp)", s.Name, s.Snapshot)
 	}
 	owner, size, err := copyResult(s, out)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	a.logf("service %s: %d MiB of data in %s (tmpfs of a lease: %d MiB)", s.Name, size, s.Snapshot, tmpfsMiB(s.Memory))
-	return owner, nil
+	return owner, size, nil
+}
+
+// dataMiBOf is the size of the data directory (/golden) of a running SQL build container, in MiB. It is read before the
+// service stops, so a checkpoint at shutdown may change it a little. The total counts even when du exits non-zero (a file
+// that vanished while it counted); the error says why when there is none (the image has no du).
+func (a *App) dataMiBOf(build string) (int, error) {
+	out, err := a.D.Run(60*time.Second, "exec", build, "du", "-sk", "/golden")
+	f := strings.Fields(out)
+	if len(f) < 1 {
+		return 0, fmt.Errorf("du printed nothing (%v)", err)
+	}
+	kb, perr := strconv.Atoi(f[0])
+	if perr != nil || kb < 0 {
+		return 0, fmt.Errorf("du printed %q (%v)", f[0], err)
+	}
+	return (kb + 1023) / 1024, nil
 }
 
 // sql runs SQL in the build container: stdin is the script, db the database it runs in.
@@ -226,13 +243,11 @@ func (a *App) buildGolden(p Profile, repo, key string, tags map[string]string) e
 	}
 	removeAll()
 	defer removeAll()
-	// A port the profile leaves to estol (0) is picked for the build container too: free on the host and not held by a lease,
-	// and the admission lock is kept until the containers run, so that no lease picks the same one meanwhile. A lease usually
-	// gets another number (the build is removed, so by chance it can be the same): a service with such a port has to start from
-	// its data on another port (its advertised address is not kept in it, or is replaced at start).
-	// Note: build containers are not in reservePorts, so once the lock is released only the bind test of freePort keeps a
-	// concurrent pick away from a build's port (about 1 in 8000 per pick if the forwarder of the VM binds late; the later
-	// docker run then fails loudly with "port is already allocated"). Record the build's ports in a label if that ever shows.
+	// A port the profile leaves to estol (0) is picked for the build container too: free on the host and not held by a lease
+	// or by another golden build, and the admission lock is kept until the containers run, so that no lease picks the same one
+	// meanwhile (once they run, their published ports are in the list a pick starts from). A lease usually gets another number
+	// (the build is removed, so by chance it can be the same): a service with such a port has to start from its data on another
+	// port (its advertised address is not kept in it, or is replaced at start).
 	var portLock *Lock // Unlock of nil is a no-op, and of a lock already released
 	defer func() { portLock.Unlock() }()
 	if slices.ContainsFunc(snap, Svc.picksPorts) {
@@ -240,11 +255,11 @@ func (a *App) buildGolden(p Profile, repo, key string, tags map[string]string) e
 		if portLock, err = LockFile(a.State+"/admit.lock", 2*time.Minute, a.Stop); err != nil {
 			return err
 		}
-		leases, _, err := a.List()
+		leases, builds, err := a.List()
 		if err != nil {
 			return err
 		}
-		used, _, err := reservePorts(leases, 0)
+		used, _, err := reservePorts(leases, builds, 0)
 		if err != nil {
 			return err
 		}
@@ -325,6 +340,16 @@ func (a *App) buildGolden(p Profile, repo, key string, tags map[string]string) e
 			}
 		}
 	}
+	dataMiB := map[string]int{} // what each golden image holds, written on it as a label (a lease is budgeted by it)
+	for _, s := range snap {
+		if s.Kind != "generic" {
+			if n, err := a.dataMiBOf(bname(s)); err == nil {
+				dataMiB[s.Name] = n
+			} else {
+				a.logf("service %s: the size of its data could not be read (%v); leases of it are budgeted by the memory limit only", s.Name, err)
+			}
+		}
+	}
 	for _, s := range snap { // stop all, check all, then commit all
 		if _, err := a.D.Run(120*time.Second, "stop", "-t", "60", bname(s)); err != nil {
 			return err
@@ -334,11 +359,11 @@ func (a *App) buildGolden(p Profile, repo, key string, tags map[string]string) e
 			return fmt.Errorf("service %s did not stop cleanly (oom, exit code: %s): its data directory may be incomplete", s.Name, st)
 		}
 		if s.Kind == "generic" {
-			owner, err := a.copyData(s, bname(s))
+			owner, n, err := a.copyData(s, bname(s))
 			if err != nil {
 				return err
 			}
-			owners[s.Name] = owner
+			owners[s.Name], dataMiB[s.Name] = owner, n
 		}
 	}
 	for _, s := range snap {
@@ -346,8 +371,12 @@ func (a *App) buildGolden(p Profile, repo, key string, tags map[string]string) e
 		if s.Kind == "generic" {
 			src += "-copy"
 		}
-		if _, err := a.D.Run(300*time.Second, "commit", "--change", "LABEL agentbed.role=golden", "--change", "LABEL agentbed.golden="+key, "--change", "LABEL agentbed.profile="+p.Name,
-			"--change", "LABEL agentbed.service="+s.Name, "--change", "LABEL agentbed.uid="+owners[s.Name], src, tags[s.Name]); err != nil {
+		commit := []string{"commit", "--change", "LABEL agentbed.role=golden", "--change", "LABEL agentbed.golden=" + key, "--change", "LABEL agentbed.profile=" + p.Name,
+			"--change", "LABEL agentbed.service=" + s.Name, "--change", "LABEL agentbed.uid=" + owners[s.Name]}
+		if n, ok := dataMiB[s.Name]; ok {
+			commit = append(commit, "--change", "LABEL "+lDataMiB+"="+strconv.Itoa(n))
+		}
+		if _, err := a.D.Run(300*time.Second, append(commit, src, tags[s.Name])...); err != nil {
 			return err
 		}
 	}

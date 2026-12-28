@@ -987,6 +987,39 @@ func TestDockerSnapshotServiceOnAPortEstolPicks(t *testing.T) {
 	}
 }
 
+// The golden build writes the size of the data on each image (a Postgres service and a generic one), and a lease is budgeted by it.
+func TestDockerGoldenImagesSayTheirData(t *testing.T) {
+	a := testApp(t, 3)
+	for _, img := range []string{"redis:7-alpine", "postgres:16-alpine"} {
+		if !a.D.ImageExists(img) {
+			t.Skipf("%s is not present: %s", img, a.D.PullHint(img))
+		}
+	}
+	seed := `perl -MIO::Socket::INET -e '$s=IO::Socket::INET->new("127.0.0.1:$ENV{KV_PORT}") or die "connect"; print $s "SET k v\r\nSAVE\r\n"; $x=<$s>; $y=<$s>; die "reply $x $y" unless $y=~/^\+OK/'`
+	sb, _ := json.Marshal(seed)
+	p, repo := repoWith(t, `{"name":"selftest","services":{
+		"db":{"kind":"postgres","init_sql_files":["testdata/init.sql"]},
+		"kv":{"kind":"generic","image":"redis:7-alpine","ports":{"main":6379},"snapshot":"/data","command":["redis-server","--appendonly","no"]}},
+		"migrate":[["sh","-c",`+string(sb)+`]],"key_paths":["testdata"],"env":{"KV_PORT":"{kv_port}"}}`)
+	r, err := a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: time.Hour, OwnerPID: os.Getpid()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tags, _, err := a.goldenTags(p, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := a.goldenDataMiB(p, tags)
+	if len(data) != 2 || data["db"] < 1 || data["kv"] < 1 || data["db"] > 500 || data["kv"] > 50 {
+		t.Errorf("the golden images say they hold %v MiB (a Postgres data directory and one Redis key)", data)
+	}
+	l, _ := a.Find(r.ID)
+	if l == nil || l.Weight != leaseWeightWithData(p, data) || l.Weight < leaseWeightMiB(p) {
+		t.Fatalf("the lease is budgeted %+v, want %d (%v)", l, leaseWeightWithData(p, data), data)
+	}
+	t.Logf("data %v MiB, budget %d MiB", data, l.Weight)
+}
+
 // Kafka with a golden image and a port estol picks: a topic with records is in the golden image, two leases run from it at the same time, each
 // advertising its own port, which is not the one the data was written with (at least one of them), and the data is the same in both
 // until one of them changes it. A reset starts the broker on its port again, and a warm lease is claimed with the port it was made with.

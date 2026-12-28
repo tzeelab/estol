@@ -683,7 +683,7 @@ func TestParsePSNewAndOlderLeases(t *testing.T) {
 		// a lease of the version before services: containers pg and redis, the flag only on pg
 		line("agentbed-bbbb2222-pg", "pg", "bbbb2222", "1900000000", "55", "41020", "old", "1800000000", "1", "running", "127.0.0.1:41021->5432/tcp", "", "", "", "", "", "", "", "", "", ""),
 		line("agentbed-bbbb2222-redis", "redis", "bbbb2222", "1900000000", "", "", "old", "1800000000", "", "exited", "", "", "", "", "", "", "", "", "", "", ""),
-		line("agentbed-build-0123456789ab-pg", "build", "", "1900000000", "", "", "", "", "", "running", "", "", "", "", "", "", "", "", "", "", ""),
+		line("agentbed-build-0123456789ab-pg", "build", "", "1900000000", "", "", "", "", "", "running", "127.0.0.1:44076->44076/tcp, 127.0.0.1:41999->5432/tcp", "", "", "", "", "", "", "", "", "", ""),
 		line("agentbed-cccc3333-redis", "redis", "cccc3333", "1900000000", "", "", "old", "1800000000", "", "running", "", "", "", "", "", "", "", "", "", "", ""), // only redis left
 		line("agentbed-notours", "", "", "", "", "", "", "", "", "running", "", "", "", "", "", "", "", "", "", "", ""),
 		// a warm member of the pool: the last two fields are its key and the host ports estol picked for it
@@ -696,6 +696,13 @@ func TestParsePSNewAndOlderLeases(t *testing.T) {
 	leases, builds := parsePS(out)
 	if len(leases) != 4 || len(builds) != 1 {
 		t.Fatalf("got %d leases %d builds: %+v", len(leases), len(builds), leases)
+	}
+	// the ports a golden build publishes are taken: a pick of a lease or of another build starts from them
+	if got := builds[0].hostPorts(); !slices.Equal(got, []int{41999, 44076}) {
+		t.Fatalf("host ports of the build: %v", got)
+	}
+	if used, ports, err := reservePorts(leases, builds, 3); err != nil || !used[44076] || !used[41999] || !used[41001] || len(ports) != 3 || slices.Contains(ports, 44076) {
+		t.Fatalf("reserved ports: %v %v %v", used, ports, err)
 	}
 	a := leases[0]
 	if a.ID != "aaaa1111" || a.Profile != "shop" || a.OwnerPID != 77 || len(a.Ports) != 2 || len(a.Want) != 2 || a.Legacy || a.Weight != 742 {
@@ -778,6 +785,61 @@ func TestLeaseWeightScalesWithServiceMemory(t *testing.T) {
 	}
 }
 
+// The six rows of docs/benchmarks.md ("with data loaded"): the data of the golden image (du of /golden, bench/services_schema.sh rows)
+// and what a paused warm lease held. The budget must be at least what the lease held in every row; before the data was counted two rows
+// were above it (MySQL 10000 rows: 861 against 457, Kafka 1000000 records: 487 against 457).
+func TestLeaseWeightSeesTheDataOfASnapshot(t *testing.T) {
+	d := t.TempDir()
+	kafka := func(mem string) string {
+		return `{"name":"x","services":{"k":{"kind":"generic","image":"k:1","memory":"` + mem + `","ports":{"main":1},"snapshot":"/data"}}}`
+	}
+	for _, c := range []struct {
+		name    string
+		profile string
+		svc     string
+		dataMiB int
+		held    int // MiB a paused warm lease held, 0 where none was measured
+		want    int
+	}{
+		{"postgres 1000 rows", `{"name":"x","services":{"db":{"kind":"postgres"}}}`, "db", 80, 99, 400},
+		{"postgres 10000 rows", `{"name":"x","services":{"db":{"kind":"postgres"}}}`, "db", 372, 392, 628},
+		{"mysql 1000 rows", `{"name":"x","services":{"db":{"kind":"mysql"}}}`, "db", 104, 260, 400},
+		{"mysql 10000 rows, 1g", `{"name":"x","services":{"db":{"kind":"mysql","memory":"1g"}}}`, "db", 701, 861, 1024},
+		{"kafka 100000 records", kafka("1g"), "k", 21, 306, 457},
+		{"kafka 1000000 records", kafka("1g"), "k", 201, 487, 542},
+		{"default shape, a little data", `{"name":"x","services":{"pg":{"kind":"postgres"},"r":{"kind":"redis"}}}`, "pg", 60, 0, 400},
+		{"default shape, 87 MiB", `{"name":"x","services":{"pg":{"kind":"postgres"},"r":{"kind":"redis"}}}`, "pg", 87, 0, 400},
+		{"default shape, 88 MiB", `{"name":"x","services":{"pg":{"kind":"postgres"},"r":{"kind":"redis"}}}`, "pg", 88, 0, 401},
+		{"no data at all", `{"name":"x","services":{"db":{"kind":"mysql","memory":"1g"}}}`, "db", 0, 0, 457},
+		{"never more than the memory limit", `{"name":"x","services":{"db":{"kind":"mysql"}}}`, "db", 5000, 0, 512},
+	} {
+		got := leaseWeightWithData(loadJSON(t, d, c.profile), map[string]int{c.svc: c.dataMiB})
+		if got != c.want || got < c.held {
+			t.Errorf("%s: budgeted %d, want %d, and at least the %d MiB it held", c.name, got, c.want, c.held)
+		}
+	}
+	// two snapshot services add up; a service without a golden image beside a snapshot one adds its share by limit
+	two := loadJSON(t, d, `{"name":"x","services":{"my":{"kind":"mysql","memory":"1g"},"pg":{"kind":"postgres"}}}`)
+	if got := leaseWeightWithData(two, map[string]int{"my": 701, "pg": 372}); got != 1024+628 {
+		t.Errorf("two snapshot services: %d, want %d", got, 1024+628)
+	}
+	if got := leaseWeightWithData(two, map[string]int{"my": 701}); got != 1024+768*400/896 {
+		t.Errorf("one of two without a label counts by its limit: %d", got)
+	}
+	mixed := loadJSON(t, d, `{"name":"x","services":{"my":{"kind":"mysql","memory":"1g"},"k":{"kind":"generic","image":"k:1","memory":"1g","ports":{"main":1}}}}`)
+	if got := leaseWeightWithData(mixed, map[string]int{"my": 701}); got != 1024+457 || got < 861+283 {
+		t.Errorf("a snapshot service beside an empty one: %d, want %d (they held 861 and 283 MiB)", got, 1024+457)
+	}
+	// without a label (a golden image of v0.3.0), or without a snapshot service, a lease weighs what it always did
+	mysql1g := loadJSON(t, d, `{"name":"x","services":{"db":{"kind":"mysql","memory":"1g"}}}`)
+	if leaseWeightWithData(mysql1g, nil) != 457 || leaseWeightWithData(mysql1g, map[string]int{"other": 900}) != 457 {
+		t.Error("no data known: the budget by memory limit")
+	}
+	if got := leaseWeightWithData(loadJSON(t, d, `{"name":"x","services":{"c":{"kind":"redis"}}}`), map[string]int{"c": 900}); got != 400 {
+		t.Errorf("a service without a golden image has no data to count: %d", got)
+	}
+}
+
 // Every profile shipped under examples/ must keep loading, and postgres-redis.json (the older pg_* spelling) must keep
 // becoming the two services pg and redis.
 // The budgets of the running leases count, not only the budget of the new one: two light leases left no room for a heavy
@@ -846,7 +908,7 @@ func TestExampleProfilesLoad(t *testing.T) {
 	if len(files) < 3 {
 		t.Fatalf("examples: %v", files)
 	}
-	files = append(files, filepath.Join("examples", "quickstart", ".estol.json"), filepath.Join("examples", "compose", ".estol.json"))
+	files = append(files, filepath.Join("examples", "quickstart", ".estol.json"), filepath.Join("examples", "compose", ".estol.json"), filepath.Join("examples", "kafka-snapshot", ".estol.json"))
 	for _, f := range files {
 		p, _, err := LoadProfile(f, ".")
 		if err != nil {
@@ -1418,5 +1480,35 @@ func TestPortOrder(t *testing.T) {
 	got := portOrder(map[string]int{"web": 8080, "b": 0, "a": 0, "admin": 3000})
 	if want := []string{"a", "b", "admin", "web"}; !slices.Equal(got, want) {
 		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+func TestMissingProbeCommand(t *testing.T) {
+	if !missingProbeCommand(fmt.Errorf("docker exec: exit status 127")) {
+		t.Error("exit status 127 is a missing command")
+	}
+	if missingProbeCommand(fmt.Errorf("docker exec: exit status 1")) || missingProbeCommand(nil) {
+		t.Error("a failing probe that found its command is not a missing one")
+	}
+	if sqlProbeCommand("mysql") != "mysql" || sqlProbeCommand("postgres") != "pg_isready" {
+		t.Error("probe command names")
+	}
+}
+
+func TestDataLabelAndPortRanges(t *testing.T) {
+	for v, want := range map[string]int{"0": 0, " 12\n": 12, "701": 701} {
+		if n, ok := dataLabel(v); !ok || n != want {
+			t.Errorf("dataLabel(%q) = %d, %v", v, n, ok)
+		}
+	}
+	for _, v := range []string{"", "x", "-5", "<no value>", "1.5"} {
+		if _, ok := dataLabel(v); ok {
+			t.Errorf("dataLabel(%q) should be no entry", v)
+		}
+	}
+	// docker writes consecutive ports that map to the same numbers as a range
+	got := portMap("127.0.0.1:41001-41002->41001-41002/tcp, 127.0.0.1:42000->5432/tcp, [::]:7->7/tcp")
+	if want := map[int]int{41001: 41001, 41002: 41002, 5432: 42000}; !maps.Equal(got, want) {
+		t.Errorf("portMap = %v, want %v", got, want)
 	}
 }

@@ -583,13 +583,13 @@ func (a *App) upCompose(o UpOpts) (*Result, error) {
 	fastStart := atoi(major) >= 25
 
 	weight := leaseWeightMiB(p)
-	lk, leases, err := a.admit(weight, o.Wait, true)
+	lk, leases, builds, err := a.admit(weight, o.Wait, true)
 	if err != nil {
 		return nil, err
 	}
 	defer lk.Unlock() // a no-op once unlocked below
 	a.ReapComposeLeftovers(time.Now())
-	used, ports, err := reservePorts(leases, p.Ports)
+	used, ports, err := reservePorts(leases, builds, p.Ports)
 	if err != nil {
 		return nil, err
 	}

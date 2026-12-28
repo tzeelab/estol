@@ -734,7 +734,8 @@ func (a *App) Fill(o FillOpts) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	weight := leaseWeightMiB(p)
+	tags, _, _ := a.goldenTags(p, o.RepoDir) // fillKey has just found them
+	weight := leaseWeightWithData(p, a.goldenDataMiB(p, tags))
 	checkout := checkoutID(o.RepoDir)
 	room := func(ls []Lease) string { return a.refusal(append(slices.Clone(ls), Lease{Weight: weight}), weight) }
 	made := 0 // one call makes at most N members: members that do not outlive a claim are removed and made again only by the next call

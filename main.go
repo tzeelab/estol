@@ -124,6 +124,65 @@ func leaseWeightMiB(p Profile) int {
 	return leaseBudgetMiB
 }
 
+// snapshotProcessShare: the process of a snapshot service holds up to 1/3 of its memory limit besides its data. Measured as
+// the memory of a paused warm lease minus the data of its golden image (docs/benchmarks.md): Kafka 286 of 1024 MiB, MySQL
+// 158 of 512, MongoDB 65 of 1024, Postgres 20 of 768 (the share of MySQL at 1024 MiB is 160).
+const snapshotProcessShare = 3
+
+// leaseWeightWithData is what one lease is budgeted when the golden image of each snapshot service says how much data it
+// holds (dataMiB, by service name): the data is on a tmpfs, so it is in the VM's memory for as long as the lease lives, and
+// the budget by memory limit alone does not see it (MySQL with 700 MiB of data held 861 MiB against a budget of 457). Each
+// snapshot service needs a third of its memory limit plus its data, at most its limit (the tmpfs is inside it); every other
+// service needs its share of the budget by limit; the lease is budgeted the larger of the sum and the budget by limit. A
+// snapshot service that has no entry (its image is from v0.3.0, which wrote no label) counts by limit only, so a lease of a
+// profile without snapshots, or of the old images, weighs what it always did.
+func leaseWeightWithData(p Profile, dataMiB map[string]int) int {
+	snap := map[string]bool{}
+	for _, s := range p.snapshotSvcs() {
+		snap[s.Name] = true
+	}
+	need := 0
+	for _, s := range p.Svcs {
+		m := memoryMiB(s.Memory)
+		if d, ok := dataMiB[s.Name]; ok && snap[s.Name] {
+			need += min(m, m/snapshotProcessShare+d)
+		} else {
+			need += m * leaseBudgetMiB / 896
+		}
+	}
+	return max(leaseWeightMiB(p), need)
+}
+
+// atLeast is "at least " for a profile with snapshot services: the data of their golden images is not known before they exist,
+// and a lease is budgeted more when it holds a lot (leaseWeightWithData).
+func atLeast(p Profile) string {
+	if len(p.snapshotSvcs()) > 0 {
+		return "at least "
+	}
+	return ""
+}
+
+// dataLabel reads the value of the label agentbed.data_mib: the MiB, or false when it is missing, not a number or negative.
+func dataLabel(v string) (int, bool) {
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	return n, err == nil && n >= 0
+}
+
+// goldenDataMiB reads the data size each golden image of the profile says it holds; a service whose image has no label, or
+// that cannot be read, has no entry (and a lease of it is budgeted by its limit alone).
+func (a *App) goldenDataMiB(p Profile, golden map[string]string) map[string]int {
+	out := map[string]int{}
+	for _, s := range p.snapshotSvcs() {
+		v, err := a.D.Run(30*time.Second, "image", "inspect", "--format", `{{index .Config.Labels "`+lDataMiB+`"}}`, golden[s.Name])
+		if n, ok := dataLabel(v); err == nil && ok {
+			out[s.Name] = n
+		} else if err == nil {
+			a.logf("the golden image of service %s says nothing about its data (built by an older estol): its lease is budgeted by its memory limit alone; docker rmi %s and estol golden make it say", s.Name, golden[s.Name])
+		}
+	}
+	return out
+}
+
 // defaultMax is how many leases of the smallest budget the docker VM's memory holds when ESTOL_MAX is not set, 1 to 12.
 func defaultMax(vmMiB int) int { return defaultMaxFor(vmMiB, leaseBudgetMiB) }
 
@@ -753,7 +812,7 @@ func cmdDoctor(args []string) int {
 		for _, sv := range p.Svcs {
 			fmt.Printf("  %-8s %-8s image %-24s %v\n", sv.Name, sv.Kind, sv.Image, map[bool]string{true: "present", false: "MISSING (" + app.D.PullHint(sv.Image) + ")"}[app.D.ImageExists(sv.Image)])
 		}
-		fmt.Printf("  one lease of this profile is budgeted %d MiB: %d of them fit this VM when nothing else runs (ESTOL_MAX overrides)\n", leaseWeightMiB(p), defaultMaxFor(int(mem*1024), leaseWeightMiB(p)))
+		fmt.Printf("  one lease of this profile is budgeted %s%d MiB: %s%d of them fit this VM when nothing else runs (ESTOL_MAX overrides)\n", atLeast(p), leaseWeightMiB(p), map[bool]string{true: "up to "}[atLeast(p) != ""], defaultMaxFor(int(mem*1024), leaseWeightMiB(p)))
 	} else {
 		fmt.Println("profile:", err)
 	}
@@ -827,6 +886,6 @@ func cmdCheck(args []string) int {
 	for _, k := range keys {
 		fmt.Printf("  %s=%s\n", k, env[k])
 	}
-	fmt.Printf("a lease is budgeted %d MiB\n", leaseWeightMiB(p))
+	fmt.Printf("a lease is budgeted %s%d MiB\n", atLeast(p), leaseWeightMiB(p))
 	return 0
 }
