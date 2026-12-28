@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -79,8 +80,9 @@ func (a *App) goldenExist(tags map[string]string) bool {
 }
 
 // buildArgs is the docker run command of a build container: the engine's own entrypoint, its data directory moved to
-// /golden (a path the base image does not declare a VOLUME, so `docker commit` keeps it).
-func buildArgs(s Svc, name, expires string, volumes []string) []string {
+// /golden (a path the base image does not declare a VOLUME, so `docker commit` keeps it). A Postgres build container
+// also gets -c wal_recycle=off when noWALRecycle is set; MySQL ignores it.
+func buildArgs(s Svc, name, expires string, volumes []string, noWALRecycle bool) []string {
 	run := []string{"run", "-d", "--pull", "never", "--name", name, "--memory", "1g", "--label", lRole + "=build", "--label", lExpires + "=" + expires}
 	for _, v := range append([]string{s.dataDir()}, volumes...) { // a mount stops docker making an anonymous disk volume
 		run = append(run, "--tmpfs", v)
@@ -89,8 +91,40 @@ func buildArgs(s Svc, name, expires string, volumes []string) []string {
 		run = append(run, "-e", "MYSQL_ROOT_PASSWORD="+s.Password, "-p", "127.0.0.1::3306", s.Image, "--datadir=/golden")
 		return append(run, s.Args...)
 	}
-	return append(run, "-e", "POSTGRES_USER="+s.User, "-e", "POSTGRES_PASSWORD="+s.Password, "-e", "POSTGRES_DB="+s.Database,
+	run = append(run, "-e", "POSTGRES_USER="+s.User, "-e", "POSTGRES_PASSWORD="+s.Password, "-e", "POSTGRES_DB="+s.Database,
 		"-e", "PGDATA=/golden", "-p", "127.0.0.1::5432", s.Image)
+	if noWALRecycle { // the clean stop removes the WAL segments the data no longer needs instead of keeping them for reuse, which would put up to max_wal_size of dead files into every lease's tmpfs
+		run = append(run, "-c", "wal_recycle=off")
+	}
+	return run
+}
+
+// walRecycleParam says whether a Postgres image takes -c wal_recycle=off: the parameter exists from Postgres 12, and the official images
+// (and the images built on them) name their major version in PG_MAJOR. An image that names none, or one that is not a whole number of 12
+// or more ("9.6", "x"), is built as before.
+func walRecycleParam(env []string) bool {
+	for _, e := range env {
+		if v, ok := strings.CutPrefix(e, "PG_MAJOR="); ok {
+			n, err := strconv.Atoi(v)
+			return err == nil && n >= 12
+		}
+	}
+	return false
+}
+
+// walRecycleInspect is walRecycleParam of the output of `docker image inspect --format {{json .Config.Env}}`; garbage says no.
+func walRecycleInspect(out string) bool {
+	var env []string
+	return json.Unmarshal([]byte(out), &env) == nil && walRecycleParam(env)
+}
+
+func (a *App) walRecycleOff(image string) bool {
+	out, err := a.D.Run(30*time.Second, "image", "inspect", "--format", "{{json .Config.Env}}", image)
+	if err != nil {
+		a.logf("the environment of image %s could not be read (%v): its golden build runs without wal_recycle=off", image, err)
+		return false
+	}
+	return walRecycleInspect(out)
 }
 
 // genericBuildArgs is the docker run command of the build container of a generic snapshot service: the image's own
@@ -160,7 +194,9 @@ func (a *App) copyData(s Svc, build string) (owner string, sizeMiB int, err erro
 }
 
 // dataMiBOf is the size of the data directory (/golden) of a running SQL build container, in MiB. It is read before the
-// service stops, so a checkpoint at shutdown may change it a little. The total counts even when du exits non-zero (a file
+// service stops, so the checkpoint at shutdown may change it: for Postgres built with wal_recycle=off (buildArgs) the clean
+// stop removes the WAL segments a load left, and the image can be smaller than this number. That is the size a lease is budgeted
+// by (a lease that writes can grow back to it), not the size a lease starts at. The total counts even when du exits non-zero (a file
 // that vanished while it counted); the error says why when there is none (the image has no du).
 func (a *App) dataMiBOf(build string) (int, error) {
 	out, err := a.D.Run(60*time.Second, "exec", build, "du", "-sk", "/golden")
@@ -276,7 +312,7 @@ func (a *App) buildGolden(p Profile, repo, key string, tags map[string]string) e
 	expires := strconv.FormatInt(time.Now().Add(45*time.Minute).Unix(), 10) // longer than the steps below add up to
 	for _, s := range snap {
 		covered := append(append([]string{}, s.Tmpfs...), s.dataDir())
-		args := buildArgs(s, bname(s), expires, a.volumeTmpfs(s.Image, covered))
+		args := buildArgs(s, bname(s), expires, a.volumeTmpfs(s.Image, covered), s.Kind == "postgres" && a.walRecycleOff(s.Image))
 		if s.Kind == "generic" {
 			if _, err := a.D.Run(60*time.Second, "volume", "create", "--label", lRole+"=build", "--label", lExpires+"="+expires, bname(s)); err != nil {
 				return wrapErr(err, "service %s", s.Name)
@@ -340,7 +376,7 @@ func (a *App) buildGolden(p Profile, repo, key string, tags map[string]string) e
 			}
 		}
 	}
-	dataMiB := map[string]int{} // what each golden image holds, written on it as a label (a lease is budgeted by it)
+	dataMiB := map[string]int{} // what the build read from each data directory, written on its image as a label (a lease is budgeted by it)
 	for _, s := range snap {
 		if s.Kind != "generic" {
 			if n, err := a.dataMiBOf(bname(s)); err == nil {

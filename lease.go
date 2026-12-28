@@ -26,7 +26,7 @@ import (
 // and agentbed.expires, which both versions read. A lease of an older version is still listed (and reaped) here.
 const (
 	lRole    = "agentbed.role"     // build; pg | redis on leases of older versions
-	lDataMiB = "agentbed.data_mib" // label of a golden image: the MiB of data it holds (written by the build, read to budget a lease); images of v0.3.0 have none
+	lDataMiB = "agentbed.data_mib" // label of a golden image: the MiB of data in its data directory, read by the build (for a SQL service before the engine stops, for a generic one after it stopped; written by the build, read to budget a lease); images of v0.3.0 have none
 	lLease   = "agentbed.lease"
 	lExpires = "agentbed.expires" // unix seconds
 	lOwner   = "agentbed.owner"

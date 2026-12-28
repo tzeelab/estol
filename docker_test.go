@@ -1020,6 +1020,54 @@ func TestDockerGoldenImagesSayTheirData(t *testing.T) {
 	t.Logf("data %v MiB, budget %d MiB", data, l.Weight)
 }
 
+// A Postgres golden image built after a big load holds the WAL segment in use and not the segments the load left for reuse (the build
+// container runs wal_recycle=off), while the label still says what the data directory held before the build container stopped, so the budget
+// weight of a lease does not drop with the image.
+func TestDockerPostgresGoldenDropsTheWALThatALoadLeft(t *testing.T) {
+	a := testApp(t, 3)
+	const img = "postgres:16-alpine"
+	if !a.D.ImageExists(img) {
+		t.Skipf("%s is not present: %s", img, a.D.PullHint(img))
+	}
+	repo := t.TempDir()
+	os.MkdirAll(filepath.Join(repo, "testdata"), 0o755)
+	load := "create table wal_filler (id int, pad text);\ninsert into wal_filler select g, repeat('x', 400) from generate_series(1, 300000) g;\n"
+	os.WriteFile(filepath.Join(repo, "testdata", "load.sql"), []byte(load), 0o644)
+	os.WriteFile(filepath.Join(repo, "testdata", "nonce"), []byte(fmt.Sprint(time.Now().UnixNano())), 0o644) // a new golden key every run: the image is built now, not found
+	os.WriteFile(filepath.Join(repo, ".estol.json"), []byte(`{"name":"selftest","services":{"db":{"kind":"postgres","init_sql_files":["testdata/load.sql"]}},"key_paths":["testdata"]}`), 0o644)
+	p, root, err := LoadProfile("", repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := a.Up(UpOpts{Profile: p, RepoDir: root, TTL: time.Hour, OwnerPID: os.Getpid()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tags, _, err := a.goldenTags(p, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { a.Down(r.ID); a.D.Run(60*time.Second, "rmi", tags["db"]) }) // the image holds 180 MiB and has a key of its own every run
+	out, err := a.D.Run(90*time.Second, "run", "--rm", "--pull", "never", "--entrypoint", "sh", tags["db"], "-c", `ls /golden/pg_wal | grep -c '^[0-9A-F]\{24\}$'; du -sk /golden | cut -f1`)
+	f := strings.Fields(out)
+	if err != nil || len(f) != 2 {
+		t.Fatalf("reading the WAL segments and the size of the golden image: %q (%v)", out, err)
+	}
+	segs, err1 := strconv.Atoi(f[0])
+	kb, err2 := strconv.Atoi(f[1])
+	if err1 != nil || err2 != nil {
+		t.Fatalf("reading the WAL segments and the size of the golden image: %q", out)
+	}
+	label := a.goldenDataMiB(p, tags)["db"]
+	if segs > 2 {
+		t.Errorf("the golden image holds %d WAL segments after a load that writes more than 100 MiB of WAL; the build container should not keep the ones the load left for reuse", segs)
+	}
+	if label < (kb+1023)/1024+48 {
+		t.Errorf("the label says %d MiB and the image holds %d MiB: the label is read before the build container stops and should still count the WAL the load left (the budget weight of a lease does not drop with the image)", label, (kb+1023)/1024)
+	}
+	t.Logf("%d WAL segments, image data %d MiB, label %d MiB", segs, (kb+1023)/1024, label)
+}
+
 // Kafka with a golden image and a port estol picks: a topic with records is in the golden image, two leases run from it at the same time, each
 // advertising its own port, which is not the one the data was written with (at least one of them), and the data is the same in both
 // until one of them changes it. A reset starts the broker on its port again, and a warm lease is claimed with the port it was made with.

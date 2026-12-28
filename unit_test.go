@@ -1544,3 +1544,34 @@ func TestDataLabelAndPortRanges(t *testing.T) {
 		t.Errorf("portMap = %v, want %v", got, want)
 	}
 }
+
+func TestBuildArgsPostgresKeepsNoRecycledWAL(t *testing.T) {
+	s := Svc{Kind: "postgres", Image: "postgres:16-alpine", User: "u", Password: "p", Database: "d"}
+	args := buildArgs(s, "b", "1", nil, true)
+	if n := len(args); n < 3 || strings.Join(args[n-3:], " ") != "postgres:16-alpine -c wal_recycle=off" {
+		t.Fatalf("the postgres build container must end with the image and -c wal_recycle=off (the WAL a lease would copy into its tmpfs): %v", args)
+	}
+	if args = buildArgs(s, "b", "1", nil, false); args[len(args)-1] != "postgres:16-alpine" {
+		t.Fatalf("without the parameter the build container ends with the image: %v", args)
+	}
+	m := Svc{Kind: "mysql", Image: "mysql:8.4", Password: "p"}
+	if args = buildArgs(m, "b", "1", nil, true); strings.Contains(strings.Join(args, " "), "wal_recycle") {
+		t.Fatalf("a MySQL build container takes no Postgres parameter: %v", args)
+	}
+}
+
+func TestWalRecycleParam(t *testing.T) {
+	for env, want := range map[string]bool{
+		"PATH=/bin PG_MAJOR=11": false, "PG_MAJOR=10": false, "PG_MAJOR=9.6": false, "PG_MAJOR=": false, "PG_MAJOR=x": false, "PG_MAJOR=12beta": false,
+		"PG_MAJOR=12": true, "PG_MAJOR=18 PGDATA=/x": true, "PATH=/bin": false, "": false,
+	} {
+		if got := walRecycleParam(strings.Fields(env)); got != want {
+			t.Errorf("walRecycleParam(%q) = %v, want %v", env, got, want)
+		}
+	}
+	for out, want := range map[string]bool{`["PG_MAJOR=16","PGDATA=/x"]`: true, `["PG_MAJOR=11"]`: false, `null`: false, `[]`: false, `garbage`: false, ``: false, `{"PG_MAJOR":"16"}`: false} {
+		if got := walRecycleInspect(out); got != want {
+			t.Errorf("walRecycleInspect(%q) = %v, want %v", out, got, want)
+		}
+	}
+}
