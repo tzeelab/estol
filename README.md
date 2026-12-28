@@ -289,7 +289,7 @@ More in [docs/usage.md](docs/usage.md#security). To report a vulnerability, see 
 | Docker Desktop, OrbStack, Intel Macs, rootless Docker, WSL2 | Untested |
 | Windows | Not supported |
 
-Tested database versions: Postgres 16 and MySQL 8.4, and through a compose file Postgres 16 and MySQL 8.0.
+Tested database versions: Postgres 16 and MySQL 8.4 were benchmarked, and through a compose file Postgres 16 and MySQL 8.0. A smaller check (golden build, `up`, `reset`, a warm lease; five tables of 1000 rows) also passed with Postgres 18, MySQL 8.0 and 9, and MariaDB 10.11 and 11 ([docs/services.md](docs/services.md#limits)).
 
 ## Documentation
 

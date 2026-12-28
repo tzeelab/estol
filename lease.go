@@ -1110,7 +1110,7 @@ func runArgs(s Svc, name, golden, owner string, labels, volumes []string) []stri
 			}
 			server = quote(argv)
 		case "mysql":
-			server = "mysqld --datadir=" + s.dataDir() + " " + quote(s.Args)
+			server = mysqlServer + " --datadir=" + s.dataDir() + " " + quote(s.Args)
 		default:
 			server = "postgres -D " + s.dataDir() + " " + quote(s.Args)
 		}
@@ -1198,7 +1198,8 @@ func (a *App) ready(s Svc, name string, hp map[int]int) error {
 		return err
 	case "mysql":
 		// a TCP login with the root password: the temporary server of the image's entrypoint has no TCP and no password
-		_, err := a.D.Run(15*time.Second, "exec", "-e", "MYSQL_PWD="+s.Password, name, "mysql", "--protocol=tcp", "-h127.0.0.1", "-uroot", "-e", "SELECT 1")
+		_, err := a.D.Run(15*time.Second, append([]string{"exec", "-e", "MYSQL_PWD=" + s.Password, name},
+			mysqlClient("--protocol=tcp", "-h127.0.0.1", "-uroot", "-e", "SELECT 1")...)...)
 		return err
 	}
 	if len(s.ReadyCmd) > 0 {
@@ -1219,11 +1220,23 @@ func missingProbeCommand(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "exit status 127")
 }
 
+// sqlProbeCommand names, for the timeout message, the command a probe of the kind runs in the container.
 func sqlProbeCommand(kind string) string {
 	if kind == "mysql" {
-		return "mysql"
+		return "`mysql` or `mariadb`"
 	}
-	return "pg_isready"
+	return "`pg_isready`"
+}
+
+// mysqlServer starts the server of an image of kind mysql: mysqld, or mariadbd where the image has dropped the mysql names (mariadb:11).
+// With neither, the shell says it cannot find mysqld.
+const mysqlServer = "$(command -v mysqld || command -v mariadbd || echo mysqld)"
+
+// mysqlClient is the command (after `docker exec NAME`) that runs the SQL client of an image of kind mysql with args: `mysql`, or `mariadb`
+// where the image has dropped the mysql names (mariadb:11). With neither, the shell exits with status 127, the status of a missing command
+// (`exec ""` would not: ash and dash say 126, permission denied).
+func mysqlClient(args ...string) []string {
+	return append([]string{"sh", "-c", `c=$(command -v mysql || command -v mariadb) || exit 127; exec "$c" "$@"`, "sh"}, args...)
 }
 
 // waitReady polls until the service answers, its container stops, the timeout passes, the user interrupts or abort closes.
@@ -1251,7 +1264,7 @@ func (a *App) waitReady(s Svc, name string, hp map[int]int, timeout time.Duratio
 			if s.Kind == "generic" {
 				hint = "; raise ready_timeout if it is only slow"
 			} else if missingProbeCommand(last) {
-				hint = "; exit status 127 means the image has no `" + sqlProbeCommand(s.Kind) + "` command, which kind " + s.Kind + " runs in the container"
+				hint = "; exit status 127 means the image has no " + sqlProbeCommand(s.Kind) + " command, which kind " + s.Kind + " runs in the container"
 			}
 			return fmt.Errorf("service %s (%s, %s) not ready after %s%s; last probe: %v%s", s.Name, s.Kind, s.Image, timeout, hint, last, a.diagnose(name))
 		}

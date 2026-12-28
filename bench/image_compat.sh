@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Does a SQL image work with estol? For each KIND:IMAGE given (kind postgres or mysql), with a small schema and fixture (bench/schema_gen.py: 5 tables of 1000 rows):
 #   golden (estol golden), up (the three counts read back by docker exec), reset (a row is deleted first, then reset must bring it back), pool fill + a claim (read back again).
-# Usage: image_compat.sh KIND:IMAGE [KIND:IMAGE ...]      e.g.  image_compat.sh postgres:postgres:18-alpine mysql:mysql:8.0 mysql:mysql:9 mysql:mariadb:10.11
+# Usage: image_compat.sh KIND:IMAGE [KIND:IMAGE ...]      e.g.  image_compat.sh postgres:postgres:18-alpine mysql:mysql:8.0 mysql:mysql:9 mysql:mariadb:10.11 mysql:mariadb:11
 # env:   AB (estol binary, default ./estol), the daemon as in daemon.sh, PULL=1 to pull an image that the daemon does not have (default: skip it and say so).
 # Prints, for every image, what it declares (VOLUME, PGDATA, entrypoint), which client and server commands it has, and one RESULT line. A failure is reported with the first
 # lines of its error (the lines that start with estol:) and the script goes on; nothing is fixed here and no image gets a special case. Exit 0 only when every image passed all four steps.

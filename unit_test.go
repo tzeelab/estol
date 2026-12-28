@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -750,7 +752,7 @@ func TestRunArgs(t *testing.T) {
 	join := func(a []string) string { return strings.Join(a, " ") }
 	my := join(runArgs(by["db"], "agentbed-i-db", "gold-db", "999:998", []string{"l=1"}, nil))
 	for _, want := range []string{"--user mysql", "--memory 512m", "--tmpfs /var/lib/mysql:rw,uid=999,gid=998,mode=700,size=320m", "-p 127.0.0.1::3306", "--entrypoint sh",
-		"--label l=1", "--pull never", "gold-db -c cp -a /golden/. /var/lib/mysql/ && exec mysqld --datadir=/var/lib/mysql '--skip-log-bin'"} {
+		"--label l=1", "--pull never", "gold-db -c cp -a /golden/. /var/lib/mysql/ && exec $(command -v mysqld || command -v mariadbd || echo mysqld) --datadir=/var/lib/mysql '--skip-log-bin'"} {
 		if !strings.Contains(my, want) {
 			t.Errorf("mysql: %q missing from %s", want, my)
 		}
@@ -1490,8 +1492,38 @@ func TestMissingProbeCommand(t *testing.T) {
 	if missingProbeCommand(fmt.Errorf("docker exec: exit status 1")) || missingProbeCommand(nil) {
 		t.Error("a failing probe that found its command is not a missing one")
 	}
-	if sqlProbeCommand("mysql") != "mysql" || sqlProbeCommand("postgres") != "pg_isready" {
+	if sqlProbeCommand("mysql") != "`mysql` or `mariadb`" || sqlProbeCommand("postgres") != "`pg_isready`" {
 		t.Error("probe command names")
+	}
+}
+
+func TestMysqlClientFallsBackToMariadb(t *testing.T) {
+	got := mysqlClient("--protocol=tcp", "-e", "SELECT 1")
+	want := []string{"sh", "-c", `c=$(command -v mysql || command -v mariadb) || exit 127; exec "$c" "$@"`, "sh", "--protocol=tcp", "-e", "SELECT 1"}
+	if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
+		t.Errorf("mysqlClient = %q, want %q", got, want)
+	}
+	// what the shell does with it, on this machine: the first name found is run with the arguments, none found is status 127
+	dir := t.TempDir()
+	for _, tool := range []string{"mariadb"} {
+		script := "#!/bin/sh\necho " + tool + " \"$@\"\n"
+		if err := os.WriteFile(filepath.Join(dir, tool), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(path string) (string, error) {
+		c := exec.Command(got[0], got[1:]...)
+		c.Env = []string{"PATH=" + path}
+		out, err := c.Output()
+		return strings.TrimSpace(string(out)), err
+	}
+	if out, err := run(dir); err != nil || out != "mariadb --protocol=tcp -e SELECT 1" {
+		t.Errorf("only mariadb in the image: %q, %v", out, err)
+	}
+	err := func() error { _, err := run(t.TempDir()); return err }()
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) || ee.ExitCode() != 127 || !missingProbeCommand(fmt.Errorf("docker exec: exit status %d", ee.ExitCode())) {
+		t.Errorf("neither in the image: %v, want exit status 127", err)
 	}
 }
 

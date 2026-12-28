@@ -179,8 +179,8 @@ func (a *App) dataMiBOf(build string) (int, error) {
 func (a *App) sql(s Svc, name, db, stdin string, extra ...string) error {
 	var args []string
 	if s.Kind == "mysql" {
-		args = []string{"exec", "-i", "-e", "MYSQL_PWD=" + s.Password, name, "mysql", "--protocol=tcp", "-h127.0.0.1", "-uroot",
-			"--default-character-set=utf8mb4", "--comments", "--database=" + db}
+		args = append([]string{"exec", "-i", "-e", "MYSQL_PWD=" + s.Password, name}, mysqlClient("--protocol=tcp", "-h127.0.0.1", "-uroot",
+			"--default-character-set=utf8mb4", "--comments", "--database="+db)...)
 	} else {
 		args = []string{"exec", "-i", "-e", "PGPASSWORD=" + s.Password, name, "psql", "-h", "127.0.0.1", "-U", s.User, "-d", db, "-v", "ON_ERROR_STOP=1", "-q"}
 	}
