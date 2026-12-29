@@ -4,6 +4,7 @@
 # Usage: services_baseline.sh [N=5]     env: AB (estol binary, default ./estol), the daemon as in daemon.sh,
 #                                       HOST_MIN_FREE (20: stop below 20% free host memory)
 # (MongoDB is ready when the port accepts and stays open; see tcp_probe.)
+# Since estol passes --init to the containers of a lease, a re-run differs from the raw arms by that flag (the figures in docs/services.md were measured before).
 # Arms: estol  = `estol up` of a generic service (memory limit, process limit, tmpfs on every VOLUME path of the image);
 #       raw    = `docker run` as a person types it: the same image, memory limit, process limit, env, command and published port,
 #                the image's VOLUME paths left as anonymous disk volumes;

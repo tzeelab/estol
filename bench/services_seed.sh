@@ -4,6 +4,7 @@
 #                                   SVCS ("mongo es"), MONGO_MEM_MIB (1024: memory limit of the MongoDB container, tmpfs = that minus 192),
 #                                   ES_MEM_MIB (1536: the same for Elasticsearch),
 #                                   SCALE (1: the number of documents is multiplied by it; 1 = 400000 in MongoDB, 25000 in Elasticsearch)
+# Since estol passes --init to the containers of a lease, a re-run differs from the raw arms by that flag (the figures in docs/services.md were measured before).
 # Per service, n rounds (+1 warm-up, not reported), one container at a time:
 #   up      `estol up` of an empty lease (as in services_baseline.sh), seconds until ready;
 #   seed    the data load on that lease: MongoDB 20 collections x 20000 documents with 3 indexes each (mongosh in the container);

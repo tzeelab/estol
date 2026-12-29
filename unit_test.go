@@ -751,22 +751,22 @@ func TestRunArgs(t *testing.T) {
 	}
 	join := func(a []string) string { return strings.Join(a, " ") }
 	my := join(runArgs(by["db"], "agentbed-i-db", "gold-db", "999:998", []string{"l=1"}, nil))
-	for _, want := range []string{"--user mysql", "--memory 512m", "--tmpfs /var/lib/mysql:rw,uid=999,gid=998,mode=700,size=320m", "-p 127.0.0.1::3306", "--entrypoint sh",
+	for _, want := range []string{"-d --init --pull never", "--user mysql", "--memory 512m", "--tmpfs /var/lib/mysql:rw,uid=999,gid=998,mode=700,size=320m", "-p 127.0.0.1::3306", "--entrypoint sh",
 		"--label l=1", "--pull never", "gold-db -c cp -a /golden/. /var/lib/mysql/ && exec $(command -v mysqld || command -v mariadbd || echo mysqld) --datadir=/var/lib/mysql '--skip-log-bin'"} {
 		if !strings.Contains(my, want) {
 			t.Errorf("mysql: %q missing from %s", want, my)
 		}
 	}
 	pg := join(runArgs(by["pg"], "n", "gold-pg", "70:70", nil, nil))
-	if !strings.Contains(pg, "exec postgres -D /var/lib/postgresql/data '-c' 'fsync=off'") || !strings.Contains(pg, "--user postgres") || !strings.Contains(pg, "size=576m") {
+	if !strings.Contains(pg, "-d --init --pull never") || !strings.Contains(pg, "exec postgres -D /var/lib/postgresql/data '-c' 'fsync=off'") || !strings.Contains(pg, "--user postgres") || !strings.Contains(pg, "size=576m") {
 		t.Errorf("postgres: %s", pg)
 	}
 	rd := join(runArgs(by["cache"], "n", "", "", nil, nil))
-	if !strings.HasSuffix(rd, "redis:7-alpine redis-server --save  --appendonly no") || !strings.Contains(rd, "--tmpfs /data") || !strings.Contains(rd, "--pids-limit 128") {
+	if !strings.Contains(rd, "-d --init --pull never") || !strings.HasSuffix(rd, "redis:7-alpine redis-server --save  --appendonly no") || !strings.Contains(rd, "--tmpfs /data") || !strings.Contains(rd, "--pids-limit 128") {
 		t.Errorf("redis: %s", rd)
 	}
 	g := join(runArgs(by["mail"], "n", "", "", nil, []string{"/var/lib/x"}))
-	if !strings.HasSuffix(g, "-e A=1 -e B=2 m:1 serve --x") || !strings.Contains(g, "--tmpfs /data") || !strings.Contains(g, "--tmpfs /var/lib/x:rw,size=128m") || !strings.Contains(g, "-p 127.0.0.1::1025") {
+	if !strings.Contains(g, "-d --init --pull never") || !strings.HasSuffix(g, "-e A=1 -e B=2 m:1 serve --x") || !strings.Contains(g, "--tmpfs /data") || !strings.Contains(g, "--tmpfs /var/lib/x:rw,size=128m") || !strings.Contains(g, "-p 127.0.0.1::1025") {
 		t.Errorf("generic: %s", g)
 	}
 }
@@ -1012,7 +1012,7 @@ func TestSelfPickedPortsForServicesThatAdvertiseTheirOwnAddress(t *testing.T) {
 		t.Fatalf("resolve must pick only the 0 ports and leave the original alone: %+v %v / %+v", r.Ports, err, k.Ports)
 	}
 	args := strings.Join(runArgs(r, "n", "", "", nil, nil), " ")
-	for _, want := range []string{"-p 127.0.0.1:44001:44001", "-p 127.0.0.1::9093", "-e ADV=PLAINTEXT://127.0.0.1:44001", "-e LISTEN=PLAINTEXT://:44001,CTL://:9093",
+	for _, want := range []string{"-d --init --pull never", "-p 127.0.0.1:44001:44001", "-p 127.0.0.1::9093", "-e ADV=PLAINTEXT://127.0.0.1:44001", "-e LISTEN=PLAINTEXT://:44001,CTL://:9093",
 		`-e JSON={"a":1}`, "k:1 --port=44001"} {
 		if !strings.Contains(args, want) {
 			t.Errorf("%q missing from %s", want, args)
@@ -1317,7 +1317,7 @@ func TestRunArgsGenericSnapshot(t *testing.T) {
 	s.entry, s.cmd = []string{"docker-entrypoint.sh"}, []string{"mongod"}
 	join := func(a []string) string { return strings.Join(a, " ") }
 	got := join(runArgs(s, "n", "gold", "999:998", []string{"l=1"}, []string{"/other"}))
-	for _, want := range []string{"--user 999:998", "--entrypoint sh", "--memory 1g", "--tmpfs /data/db:rw,uid=999,gid=998,mode=700,size=832m", "--tmpfs /tmp",
+	for _, want := range []string{"-d --init --pull never", "--user 999:998", "--entrypoint sh", "--memory 1g", "--tmpfs /data/db:rw,uid=999,gid=998,mode=700,size=832m", "--tmpfs /tmp",
 		"--tmpfs /other:rw,size=832m", "-e A=1 -e B=2", "-p 127.0.0.1::27017", "--label l=1",
 		"gold -c cp -a /golden/. /data/db/ && exec 'docker-entrypoint.sh' 'mongod' '--bind_ip_all'"} {
 		if !strings.Contains(got, want) {
@@ -1351,6 +1351,9 @@ func TestGenericBuildArgs(t *testing.T) {
 	if strings.Contains(got, "--entrypoint") {
 		t.Errorf("the build runs the image's own entrypoint: %s", got)
 	}
+	if strings.Contains(got, "--init") {
+		t.Errorf("a golden build does not run under docker's init (only the containers of a lease do): %s", got)
+	}
 }
 
 // A service with a golden image and a port estol picks (Kafka advertises it): the build container gets one port, published on the
@@ -1376,6 +1379,16 @@ func TestGenericBuildArgsWithAPickedPort(t *testing.T) {
 	}
 	if strings.Contains(got, "::0") || strings.Contains(got, "=0") {
 		t.Errorf("the build must not see the port 0: %s", got)
+	}
+	if strings.Contains(got, "--init") {
+		t.Errorf("a golden build does not run under docker's init: %s", got)
+	}
+	// the lease container of the same service (the shape of examples/kafka-snapshot) runs under it, on the port estol picked
+	lease := strings.Join(runArgs(r, "n", "gold", "999:998", nil, nil), " ")
+	for _, want := range []string{"-d --init --pull never", "-p 127.0.0.1:43001:43001", "-p 127.0.0.1::9093", "--entrypoint sh", "gold -c cp -a /golden/. /data/ && exec "} {
+		if !strings.Contains(lease, want) {
+			t.Errorf("%q missing from %s", want, lease)
+		}
 	}
 	// the migrate command of the build sees the address of the build container
 	rp := p
@@ -1553,6 +1566,9 @@ func TestBuildArgsPostgresKeepsNoRecycledWAL(t *testing.T) {
 	}
 	if args = buildArgs(s, "b", "1", nil, false); args[len(args)-1] != "postgres:16-alpine" {
 		t.Fatalf("without the parameter the build container ends with the image: %v", args)
+	}
+	if slices.Contains(args, "--init") {
+		t.Fatalf("a golden build does not run under docker's init (only the containers of a lease do): %v", args)
 	}
 	m := Svc{Kind: "mysql", Image: "mysql:8.4", Password: "p"}
 	if args = buildArgs(m, "b", "1", nil, true); strings.Contains(strings.Join(args, " "), "wal_recycle") {

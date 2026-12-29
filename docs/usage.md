@@ -75,6 +75,7 @@ JSON
 ## Requirements and platforms
 
 - A `docker` CLI on `PATH` and a Docker daemon on the same machine (ports are published on `127.0.0.1` of the daemon's machine). estol never pulls images: pull what the profile names first.
+- `docker-init` on the daemon's host (Docker Engine installs it): the containers of a lease start with `docker run --init`, so a daemon without it cannot start one.
 - **Tested:** macOS on Apple Silicon (Apple M4 Pro, 24 GB), with a dedicated colima VM (4 CPU, 6 GiB, 20 GiB disk, Ubuntu guest, Docker 29.x).
 - **Checked in CI, not otherwise used:** native Docker on Linux. The unit tests pass on Ubuntu and macOS runners, and the tests that need a daemon passed on an Ubuntu runner of GitHub Actions. The workflow was started by hand six times: the first run failed one timing test (`TestDockerCapacityWaitAndReap`, fixed since) and still showed green, because the job may fail without failing the build, so read the log; the next five passed (`go test` took 68 s in the first of them and 141 s on the code of v0.2.0, which has more tests; four tests for heavier services are skipped because their images are not pulled). The workflow is set to run nightly; as of 2026-12-24 no nightly run has happened yet.
 - **Untested:** Docker Desktop, OrbStack, Intel Macs, and Linux with a remote or rootless daemon. CI cross-builds linux/amd64, linux/arm64, darwin/amd64 and darwin/arm64.

@@ -77,7 +77,7 @@ These would let two leases touch each other, or cannot exist twice:
 - more than one replica, and published UDP ports;
 - `build` without `image`, a missing bind-mount source, and a service without a memory limit.
 
-Everything else passes through to compose unchanged, also `privileged`, `devices` and `cap_add`. The list catches accidents. It is not a sandbox: a compose file is code, like the rest of the profile.
+Everything else passes through to compose unchanged, also `privileged`, `devices` and `cap_add`. estol does not add `init`: a compose service runs under docker's init only if its file says `init: true`. The list catches accidents. It is not a sandbox: a compose file is code, like the rest of the profile.
 
 ## Services that tell clients their address
 

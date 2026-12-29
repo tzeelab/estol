@@ -92,6 +92,63 @@ func psql(t *testing.T, a *App, name, db, sql string) string {
 	return out
 }
 
+// inspectOf is one field of `docker inspect` of a container.
+func inspectOf(t *testing.T, a *App, name, format string) string {
+	t.Helper()
+	out, err := a.D.Run(30*time.Second, "inspect", "--format", format, name)
+	if err != nil {
+		t.Fatalf("inspect %s: %v", name, err)
+	}
+	return out
+}
+
+// Every service container that estol starts itself runs under docker's init (HostConfig.Init; the profile here is the older pg/redis form): in a
+// fresh lease, in a warm member and in the same container after a claim has thawed it, and in the container that a reset makes again. A path that built its own
+// docker run would lose it. A reset makes only the services with a golden image again (pg here, not redis): the test says so by the container id.
+func TestDockerLeaseServicesRunUnderDockerInit(t *testing.T) {
+	a := testApp(t, 4)
+	p, repo := selftestRepo(t, nil)
+	check := func(when, id string) {
+		t.Helper()
+		for _, svc := range []string{"pg", "redis"} {
+			if got := inspectOf(t, a, svcContainer(id, svc), "{{.HostConfig.Init}}"); got != "true" {
+				t.Errorf("%s: HostConfig.Init of %s is %q, want true", when, svc, got)
+			}
+		}
+	}
+	r, err := a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("fresh lease", r.ID)
+	pg, redis := svcContainer(r.ID, "pg"), svcContainer(r.ID, "redis")
+	pgBefore, redisBefore := inspectOf(t, a, pg, "{{.Id}}"), inspectOf(t, a, redis, "{{.Id}}")
+	if _, err := a.Reset(p, repo, r.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	if inspectOf(t, a, pg, "{{.Id}}") == pgBefore || inspectOf(t, a, redis, "{{.Id}}") != redisBefore {
+		t.Fatal("a reset must make the service with a golden image again (pg) and leave the other one (redis) as it is")
+	}
+	check("after reset", r.ID)
+	if err := a.Down(r.ID); err != nil {
+		t.Fatal(err)
+	}
+	members := fillN(t, a, p, repo, 1)
+	check("warm member", members[0])
+	memberPG := inspectOf(t, a, svcContainer(members[0], "pg"), "{{.Id}}")
+	c, err := a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: time.Hour, OwnerPID: os.Getpid()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.ID != members[0] || inspectOf(t, a, svcContainer(c.ID, "pg"), "{{.Id}}") != memberPG {
+		t.Fatalf("the claim must thaw the member %s and its container, it made %s", members[0], c.ID)
+	}
+	check("claimed member", c.ID)
+	if err := a.Down(c.ID); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestDockerParallelIsolation(t *testing.T) {
 	a := testApp(t, 12)
 	p, repo := selftestRepo(t, nil)

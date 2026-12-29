@@ -1069,7 +1069,11 @@ func runArgs(s Svc, name, golden, owner string, labels, volumes []string) []stri
 	if s.Kind == "redis" {
 		pids = "128"
 	}
-	run := []string{"run", "-d", "--pull", "never", "--name", name, "--memory", s.Memory, "--pids-limit", pids,
+	// --init puts docker's own init (tini) in front of the service as PID 1: it reaps the processes that a `docker exec` or an orphan leaves
+	// behind (as PID 1 the Redis and Kafka images do not wait for them and keep each as a defunct entry that counts against --pids-limit),
+	// and it stands between the service and the orphans that exit badly (a Postgres postmaster that adopts one that dies by a signal or
+	// exits with a status other than 0 or 1 restarts the whole server; seen with PostgreSQL 16). It needs docker-init on the daemon's host.
+	run := []string{"run", "-d", "--init", "--pull", "never", "--name", name, "--memory", s.Memory, "--pids-limit", pids,
 		"--label", lRole + "=svc"} // overrides agentbed.role=build, which a golden image carries from its build container
 	for _, l := range labels {
 		run = append(run, "--label", l)
