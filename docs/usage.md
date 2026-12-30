@@ -28,7 +28,7 @@ All commands except `check`, `version` and `help` need a reachable daemon. `--pr
 | `estol golden` | build, or find, the golden images of the profile (`run` does it for you) |
 | `estol pool fill [-n N] [-ttl D] [-claim-ttl D] [-idle]`, `estol pool drain` | keep paused, ready leases of the profile that `up` and `run` take instead of starting one; remove the ones nobody has taken. Opt-in, no compose profiles and no `after_ready`; see [pool.md](pool.md) |
 | `estol reset [flags] ID [SERVICE...]` | put the services of a lease that have a golden image (Postgres, MySQL, generic with `snapshot`) back to it: same host ports, labels and expiry. Changed `key_paths` files are loaded first. Flags go before the id |
-| `estol doctor` | docker version and VM size, lease limit, and whether the profile's images are present |
+| `estol doctor` | docker version and VM size, lease limit, whether the profile's images are present, and its golden images: built or not yet, and the size of their data, or that an image says nothing about it |
 | `estol check [--profile FILE]` | read the profile without Docker (a compose file needs the docker CLI and its compose plugin, but no daemon): services, placeholders, the environment a lease would get |
 | `estol version` (`-v`, `--version`), `estol help` (`-h`, `--help`) | print the version, print the usage |
 

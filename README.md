@@ -268,7 +268,7 @@ Do not edit .estol.json unless the task is about the profile.
 | `estol reset ID` | Put a lease's databases back to the golden image, on the same ports |
 | `estol pool fill` / `estol pool drain` | Keep warm leases ready / remove the ones nobody has taken |
 | `estol gc` | Remove dead leases and old golden images |
-| `estol doctor` | Check Docker, the lease limit and missing images |
+| `estol doctor` | Check Docker, the lease limit, missing images and the golden images (built or not, the size of their data) |
 
 `estol run` returns your command's own exit code. **125** means estol itself failed, not your tests. Flags, variables and the other exit codes are in [docs/usage.md](docs/usage.md).
 

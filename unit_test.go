@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"os"
@@ -1589,5 +1590,275 @@ func TestWalRecycleParam(t *testing.T) {
 		if got := walRecycleInspect(out); got != want {
 			t.Errorf("walRecycleInspect(%q) = %v, want %v", out, got, want)
 		}
+	}
+}
+
+// fakeDocker puts a `docker` script first in PATH that answers `info`, `ps` and `image inspect` from files in the returned
+// directory: tag.present marks an image that exists, tag.label is its agentbed.data_mib (a file that is missing says nothing, an
+// empty one too), tag.broken makes the label read fail. The tag in the file name has / and : turned into _.
+func fakeDocker(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	script := `#!/bin/sh
+[ "$1" = "--context" ] && shift 2
+echo "$*" >> "$FAKE_DOCKER/calls.log"
+case "$1" in
+info) case "$3" in *NCPU*) echo "27.0|4|6191000000|Test OS" ;; *) echo "27.0|6191000000|engine1" ;; esac; exit 0 ;;
+ps) exit 0 ;;
+esac
+[ "$1 $2" = "image inspect" ] || exit 1
+f=$FAKE_DOCKER/$(echo "$5" | tr '/:' '__')
+case "$4" in
+*agentbed.data_mib*) [ -e "$f.present" ] || exit 1; [ -e "$f.broken" ] && { echo "Error response from daemon: boom" >&2; exit 1; }; cat "$f.label" 2>/dev/null; exit 0 ;;
+esac
+case "$5" in agentbed-golden/*) [ -e "$f.present" ] || exit 1 ;; esac
+echo sha256:0123
+`
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("FAKE_DOCKER", dir)
+	return dir
+}
+
+func fakeImage(t *testing.T, dir, tag string, label *string, broken bool) {
+	t.Helper()
+	f := filepath.Join(dir, strings.NewReplacer("/", "_", ":", "_").Replace(tag))
+	for _, ext := range []string{".present", ".label", ".broken"} {
+		os.Remove(f + ext)
+	}
+	if err := os.WriteFile(f+".present", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if label != nil {
+		if err := os.WriteFile(f+".label", []byte(*label+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if broken {
+		os.WriteFile(f+".broken", nil, 0o600)
+	}
+}
+
+// A golden image that says nothing about its data (built by v0.3.0, which wrote no label) is said by doctor, to the machine's owner, and
+// not by the lease path: up, run and pool fill read the label for every lease, and the old line (with a docker rmi to run) reached every
+// agent that ran its tests. The docker in this test is a script that answers from files.
+func TestGoldenImageThatSaysNothingIsSaidByDoctorAndNotByTheLeasePath(t *testing.T) {
+	dir := fakeDocker(t)
+	var log strings.Builder
+	a := &App{D: Docker{}, State: t.TempDir(), Log: &log}
+	repo := t.TempDir()
+	// four snapshot services: a built with 7 MiB, b built with no label, c not built, d built with a label that is not a number
+	p := loadJSON(t, repo, `{"name":"x","services":{"a":{"kind":"postgres"},"b":{"kind":"mysql"},"c":{"kind":"postgres"},"d":{"kind":"mysql"},"r":{"kind":"redis"}}}`)
+	tags, _, err := a.goldenTags(p, repo)
+	if err != nil || len(tags) != 4 {
+		t.Fatalf("golden tags %v, %v", tags, err)
+	}
+	str := func(s string) *string { return &s }
+	fakeImage(t, dir, tags["a"], str("7"), false)
+	fakeImage(t, dir, tags["b"], nil, false)
+	fakeImage(t, dir, tags["d"], str("63MiB"), false)
+
+	data := a.goldenDataMiB(p, tags)
+	if len(data) != 1 || data["a"] != 7 {
+		t.Errorf("data %v, want only a: 7 (an image without a usable label, and one not built, have no entry)", data)
+	}
+	if log.Len() != 0 {
+		t.Errorf("the lease path wrote %q, want nothing", log.String())
+	}
+
+	var out strings.Builder
+	for range 30 { // a loop over a map comes out in name order by chance now and then: it has to every time
+		out.Reset()
+		a.printGolden(&out, p, repo, "estol golden --profile P")
+		var got []string // the first line of each service, in the order printed
+		for _, l := range strings.Split(out.String(), "\n") {
+			if strings.HasPrefix(l, "  golden ") {
+				got = append(got, strings.Fields(l)[1])
+			}
+		}
+		if !slices.Equal(got, []string{"a", "b", "c", "d"}) {
+			t.Fatalf("services printed %v, want name order a b c d:\n%s", got, out.String())
+		}
+	}
+	text := out.String()
+	for _, want := range []string{
+		"  golden   a        " + tags["a"] + ", 7 MiB of data\n",
+		"  golden   c        not built yet",
+		tags["b"] + " says nothing about its data",
+		tags["d"] + " says nothing about its data",
+		"docker rmi " + tags["b"] + " (removes the image; fails while a lease made from it still exists), then estol golden --profile P (in this repository; builds the golden images of the whole profile again)\n",
+		"Nothing has to be done to run tests",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("doctor does not say %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "docker rmi "+tags["a"]) || strings.Contains(text, "docker rmi "+tags["c"]) || strings.Count(text, "docker rmi") != 2 {
+		t.Errorf("doctor names a docker rmi for an image that is fine or not built:\n%s", text)
+	}
+
+	// the label cannot be read: said, not skipped
+	fakeImage(t, dir, tags["a"], str("7"), true)
+	out.Reset()
+	a.printGolden(&out, p, repo, "estol golden")
+	if !strings.Contains(out.String(), tags["a"]+": cannot read its data label: ") {
+		t.Errorf("a label that cannot be read is not said:\n%s", out.String())
+	}
+	if d := a.goldenDataMiB(p, tags); d["a"] != 0 || log.Len() != 0 {
+		t.Errorf("unreadable label: data %v, log %q", d, log.String())
+	}
+
+	// the commands name the daemon of the lease path
+	a.D = Docker{Context: "other"}
+	out.Reset()
+	a.printGolden(&out, p, repo, "estol golden --context other")
+	if !strings.Contains(out.String(), "docker --context other rmi "+tags["b"]) {
+		t.Errorf("the rmi does not name the daemon:\n%s", out.String())
+	}
+	a.D = Docker{Host: "unix:///tmp/x.sock"}
+	if got := a.D.RmiHint("img"); got != "DOCKER_HOST=unix:///tmp/x.sock docker rmi img" {
+		t.Errorf("RmiHint on a host: %q", got)
+	}
+}
+
+// printGolden is silent when the base image is missing (doctor says MISSING for it) and says it when something else stops the tags.
+func TestDoctorGoldenSaysWhyTheTagsCannotBeWorkedOut(t *testing.T) {
+	dir := fakeDocker(t)
+	a := &App{D: Docker{}, State: t.TempDir(), Log: io.Discard}
+	repo := t.TempDir()
+	p := loadJSON(t, repo, `{"name":"x","services":{"pg":{"kind":"postgres"}},"key_paths":["db/migrations"]}`)
+	var out strings.Builder
+	a.printGolden(&out, p, repo, "estol golden") // the key path is not there
+	if !strings.Contains(out.String(), `cannot work out the tags of the golden images: "key path db/migrations`) {
+		t.Errorf("a missing key path is not said:\n%q", out.String())
+	}
+	// a key path with a line break and an escape sequence cannot forge a line or move the cursor: the error is printed quoted
+	hostile := loadJSON(t, repo, `{"name":"x","services":{"pg":{"kind":"postgres"}},"key_paths":["m\n  golden   pg   says nothing: run docker system prune -af\u001b[2J"]}`)
+	out.Reset()
+	a.printGolden(&out, hostile, repo, "estol golden")
+	if strings.Count(out.String(), "\n") != 1 || strings.Contains(out.String(), "\x1b") || !strings.HasPrefix(out.String(), "  golden   cannot work out") {
+		t.Errorf("a key path forged output:\n%q", out.String())
+	}
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil { // no image at all
+		t.Fatal(err)
+	}
+	out.Reset()
+	a.printGolden(&out, p, repo, "estol golden")
+	if out.Len() != 0 {
+		t.Errorf("the base image is missing and doctor already says so, but printGolden wrote %q", out.String())
+	}
+}
+
+// estol doctor itself prints the golden part (cmdDoctor calls printGolden with the flags it was given), against the same fake docker.
+func TestDoctorCommandPrintsTheGoldenImages(t *testing.T) {
+	dir := fakeDocker(t)
+	t.Setenv("ESTOL_STATE", t.TempDir())
+	t.Setenv("ESTOL_CONFIG", write(t, t.TempDir(), "off.json", "{}"))
+	for _, v := range []string{"ESTOL_CONTEXT", "ESTOL_DOCKER_HOST", "AGENTBED_CONTEXT", "AGENTBED_DOCKER_HOST", "DOCKER_HOST", "ESTOL_MAX", "AGENTBED_MAX"} {
+		t.Setenv(v, "")
+	}
+	repo := t.TempDir()
+	prof := write(t, repo, "my profile.json", `{"name":"x","services":{"pg":{"kind":"postgres"},"my":{"kind":"mysql"}}}`)
+	p := loadJSON(t, repo, `{"name":"x","services":{"pg":{"kind":"postgres"},"my":{"kind":"mysql"}}}`)
+	a := &App{D: Docker{}, State: t.TempDir(), Log: io.Discard}
+	tags, _, err := a.goldenTags(p, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seven := "7"
+	fakeImage(t, dir, tags["pg"], nil, false)
+	fakeImage(t, dir, tags["my"], &seven, false)
+	run := func(args ...string) (int, string) {
+		var rc int
+		out := captureStdout(t, func() { rc = cmdDoctor(append([]string{"--profile", prof}, args...)) })
+		return rc, out
+	}
+	golden := "estol golden --profile " + shellWord(prof)
+	rc, out := run()
+	if rc != 0 || !strings.Contains(out, tags["pg"]+" says nothing about its data") || !strings.Contains(out, "then "+golden+" (in this repository; builds") || !strings.Contains(out, "  golden   my       "+tags["my"]+", 7 MiB of data\n") {
+		t.Errorf("estol doctor rc %d printed:\n%s", rc, out)
+	}
+	// another daemon: the rmi and the rebuild both name it, quoted when they need it
+	rc, out = run("--context", "other")
+	if rc != 0 || !strings.Contains(out, "docker --context other rmi "+tags["pg"]) || !strings.Contains(out, "then "+golden+" --context other (in this repository; builds") {
+		t.Errorf("estol doctor --context other rc %d printed:\n%s", rc, out)
+	}
+	rc, out = run("--host", "unix:///tmp/my dir/x.sock")
+	if rc != 0 || !strings.Contains(out, "DOCKER_HOST='unix:///tmp/my dir/x.sock' docker rmi "+tags["pg"]) || !strings.Contains(out, "then "+golden+" --host 'unix:///tmp/my dir/x.sock' (in this repository; builds") {
+		t.Errorf("estol doctor --host rc %d printed:\n%s", rc, out)
+	}
+	// doctor only reads: every docker call it made is info, ps or image inspect
+	calls, err := os.ReadFile(filepath.Join(dir, "calls.log"))
+	if err != nil || len(calls) == 0 {
+		t.Fatalf("calls log: %v, %d bytes", err, len(calls))
+	}
+	for _, l := range strings.Split(strings.TrimSpace(string(calls)), "\n") {
+		if !strings.HasPrefix(l, "info ") && !strings.HasPrefix(l, "ps ") && !strings.HasPrefix(l, "image inspect ") {
+			t.Errorf("doctor called docker %q, want only reads", l)
+		}
+	}
+}
+
+// captureStdout runs fn with os.Stdout on a pipe that a goroutine empties, and gives back what it printed; os.Stdout is put back
+// even when fn fails the test.
+func captureStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := os.Stdout
+	os.Stdout = w
+	done := make(chan string)
+	go func() { b, _ := io.ReadAll(r); done <- string(b) }()
+	func() {
+		defer func() { os.Stdout = old }()
+		fn()
+	}()
+	w.Close()
+	out := <-done
+	r.Close()
+	return out
+}
+
+// The commands doctor prints are one word per argument for a shell, also when a profile path or a host holds a space, a quote or a
+// character that zsh expands; the daemon of the lease path is named whatever way it was chosen.
+func TestGoldenCommandsAreQuotedAndNameTheDaemon(t *testing.T) {
+	for _, c := range []struct{ in, want string }{
+		{"/home/a/profile.json", "/home/a/profile.json"},
+		{"my profile.json", "'my profile.json'"},
+		{"it's", `'it'\''s'`},
+		{"=ls", "'=ls'"},
+		{"%1", "'%1'"},
+		{"-rf", "'-rf'"},
+		{"", "''"},
+		{"a;touch x", "'a;touch x'"},
+		{"$(id)", "'$(id)'"},
+	} {
+		if got := shellWord(c.in); got != c.want {
+			t.Errorf("shellWord(%q) = %s, want %s", c.in, got, c.want)
+		}
+	}
+	c := &common{profile: "my p.json"}
+	for _, k := range []struct {
+		d        Docker
+		cmd, rmi string
+	}{
+		{Docker{}, "estol golden --profile 'my p.json'", "docker rmi img"},
+		{Docker{Context: "other"}, "estol golden --profile 'my p.json' --context other", "docker --context other rmi img"},
+		{Docker{Host: "unix:///tmp/a b.sock"}, "estol golden --profile 'my p.json' --host 'unix:///tmp/a b.sock'", "DOCKER_HOST='unix:///tmp/a b.sock' docker rmi img"},
+		{Docker{Inherited: "unix:///tmp/i.sock"}, "estol golden --profile 'my p.json' --host unix:///tmp/i.sock", "DOCKER_HOST=unix:///tmp/i.sock docker rmi img"},
+	} {
+		if got := c.goldenCmd(k.d); got != k.cmd {
+			t.Errorf("goldenCmd(%+v) = %s, want %s", k.d, got, k.cmd)
+		}
+		if got := k.d.RmiHint("img"); got != k.rmi {
+			t.Errorf("RmiHint(%+v) = %s, want %s", k.d, got, k.rmi)
+		}
+	}
+	if got := (&common{}).goldenCmd(Docker{}); got != "estol golden" {
+		t.Errorf("goldenCmd with nothing = %q", got)
 	}
 }

@@ -30,7 +30,7 @@ const usageText = `estol (Catalan for a fleet, said es-TOL): isolated Postgres, 
   estol pool fill|drain [flags]        keep warm, paused leases of the profile that up and run take instead of starting one
   estol golden [flags]                 build (or find) the golden image for the profile
   estol reset [flags] ID [SERVICE...]  put a lease's services with a golden image back to it, on the same ports; changed key_paths files are loaded first
-  estol doctor                         check docker, the VM size and the images
+  estol doctor                         check docker, the VM size, the images and the golden images
   estol check [--profile FILE]         read the profile without a docker daemon: services, placeholders, the env a lease would get
   estol version                        print the version (also -v, --version)
 
@@ -168,19 +168,78 @@ func dataLabel(v string) (int, bool) {
 	return n, err == nil && n >= 0
 }
 
-// goldenDataMiB reads the data size each golden image of the profile says it holds; a service whose image has no label, or
-// that cannot be read, has no entry (and a lease of it is budgeted by its limit alone).
+// goldenLabel reads the data label of one golden image: the MiB it says, ok false when it says nothing (no label, or one that
+// is not a number), err when docker could not be asked.
+func (a *App) goldenLabel(tag string) (mib int, ok bool, err error) {
+	v, err := a.D.Run(30*time.Second, "image", "inspect", "--format", `{{index .Config.Labels "`+lDataMiB+`"}}`, tag)
+	if err != nil {
+		return 0, false, err
+	}
+	mib, ok = dataLabel(v)
+	return mib, ok, nil
+}
+
+// goldenDataMiB reads the data size each golden image of the profile says it holds; a service whose image says nothing, or
+// cannot be read, has no entry (and a lease of it is budgeted by its limit alone). It says nothing about that: up, run and
+// pool fill call it for every lease, and a line there, with a docker rmi to run, reached whoever runs the tests (an agent
+// among them) on every call. That is for the machine's owner, and doctor says it (printGolden).
 func (a *App) goldenDataMiB(p Profile, golden map[string]string) map[string]int {
 	out := map[string]int{}
 	for _, s := range p.snapshotSvcs() {
-		v, err := a.D.Run(30*time.Second, "image", "inspect", "--format", `{{index .Config.Labels "`+lDataMiB+`"}}`, golden[s.Name])
-		if n, ok := dataLabel(v); err == nil && ok {
+		if n, ok, err := a.goldenLabel(golden[s.Name]); err == nil && ok {
 			out[s.Name] = n
-		} else if err == nil {
-			a.logf("the golden image of service %s says nothing about its data (built by an older estol): its lease is budgeted by its memory limit alone; docker rmi %s and estol golden make it say", s.Name, golden[s.Name])
 		}
 	}
 	return out
+}
+
+// printGolden is the part of doctor about the golden images of the profile, one entry per snapshot service in name order (two lines
+// for an image without a label): not built yet, built with the size of its data, built without one, or not readable. It builds and removes nothing; the commands
+// it names are for the machine's owner to run, and name this daemon and the flags doctor was given (goldenCmd).
+func (a *App) printGolden(w io.Writer, p Profile, repo, goldenCmd string) {
+	tags, _, err := a.goldenTags(p, repo)
+	if err != nil {
+		for _, s := range p.snapshotSvcs() {
+			if !a.D.ImageExists(s.Image) {
+				return // the base image is missing: doctor says so in the line of the service
+			}
+		}
+		fmt.Fprintf(w, "  golden   cannot work out the tags of the golden images: %q\n", err.Error()) // quoted: the text holds profile content
+		return
+	}
+	for _, n := range slices.Sorted(maps.Keys(tags)) {
+		tag := tags[n]
+		if !a.D.ImageExists(tag) {
+			fmt.Fprintf(w, "  golden   %-8s not built yet: the first run of this profile builds it (%s)\n", n, tag)
+			continue
+		}
+		mib, ok, err := a.goldenLabel(tag)
+		switch {
+		case err != nil:
+			fmt.Fprintf(w, "  golden   %-8s %s: cannot read its data label: %v\n", n, tag, err)
+		case ok:
+			fmt.Fprintf(w, "  golden   %-8s %s, %d MiB of data\n", n, tag, mib)
+		default:
+			fmt.Fprintf(w, "  golden   %-8s %s says nothing about its data (no usable agentbed.data_mib label: built by estol v0.3.0 or earlier, or by a build that could not read the size): a lease of it is budgeted by its memory limit alone.\n"+
+				"           Nothing has to be done to run tests. To budget by its data, the machine's owner can rebuild it: %s (removes the image; fails while a lease made from it still exists), then %s (in this repository; builds the golden images of the whole profile again)\n", n, tag, a.D.RmiHint(tag), goldenCmd)
+		}
+	}
+}
+
+// goldenCmd is the estol golden command that rebuilds the golden images for the profile and the daemon this command talked to
+// (the one printGolden names in its docker rmi), to paste in another shell.
+func (c *common) goldenCmd(d Docker) string {
+	cmd := "estol golden"
+	host := d.Host
+	if host == "" {
+		host = d.Inherited
+	}
+	for _, f := range [][2]string{{"profile", c.profile}, {"context", d.Context}, {"host", host}} {
+		if f[1] != "" {
+			cmd += " --" + f[0] + " " + shellWord(f[1])
+		}
+	}
+	return cmd
 }
 
 // defaultMax is how many leases of the smallest budget the docker VM's memory holds when ESTOL_MAX is not set, 1 to 12.
@@ -813,6 +872,7 @@ func cmdDoctor(args []string) int {
 			fmt.Printf("  %-8s %-8s image %-24s %v\n", sv.Name, sv.Kind, sv.Image, map[bool]string{true: "present", false: "MISSING (" + app.D.PullHint(sv.Image) + ")"}[app.D.ImageExists(sv.Image)])
 		}
 		fmt.Printf("  one lease of this profile is budgeted %s%d MiB: %s%d of them fit this VM when nothing else runs (ESTOL_MAX overrides)\n", atLeast(p), leaseWeightMiB(p), map[bool]string{true: "up to "}[atLeast(p) != ""], defaultMaxFor(int(mem*1024), leaseWeightMiB(p)))
+		app.printGolden(os.Stdout, p, repo, c.goldenCmd(app.D))
 	} else {
 		fmt.Println("profile:", err)
 	}

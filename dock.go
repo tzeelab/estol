@@ -72,14 +72,30 @@ func (d Docker) Where() string {
 }
 
 // PullHint is the command that fetches an image into this daemon.
-func (d Docker) PullHint(image string) string {
+func (d Docker) PullHint(image string) string { return d.hint("pull", image) }
+
+// RmiHint is the command that removes an image from this daemon.
+func (d Docker) RmiHint(image string) string { return d.hint("rmi", image) }
+
+func (d Docker) hint(verb, image string) string {
 	switch {
 	case d.Host != "":
-		return "DOCKER_HOST=" + d.Host + " docker pull " + image
+		return "DOCKER_HOST=" + shellWord(d.Host) + " docker " + verb + " " + shellWord(image)
+	case d.Inherited != "": // the shell that pastes this may not have the DOCKER_HOST this one has
+		return "DOCKER_HOST=" + shellWord(d.Inherited) + " docker " + verb + " " + shellWord(image)
 	case d.Context != "":
-		return "docker --context " + d.Context + " pull " + image
+		return "docker --context " + shellWord(d.Context) + " " + verb + " " + shellWord(image)
 	}
-	return "docker pull " + image
+	return "docker " + verb + " " + shellWord(image)
+}
+
+// shellWord is v as one word for a POSIX shell or zsh: unchanged when it holds only plain path characters (no = or %, which zsh
+// expands at the start of a word), else in single quotes.
+func shellWord(v string) string {
+	if v != "" && strings.Trim(v, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/._:-@+,") == "" && v[0] != '-' {
+		return v
+	}
+	return "'" + strings.ReplaceAll(v, "'", `'\''`) + "'"
 }
 
 // command builds the docker invocation: --context, or DOCKER_HOST set for this child only.
