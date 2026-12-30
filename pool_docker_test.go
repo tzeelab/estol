@@ -1007,3 +1007,63 @@ func TestDockerPoolEvictionSkipsALeaseClaimedSinceTheListing(t *testing.T) {
 		t.Fatalf("a lease with a record is not removed to make room: still there %v, in the result %v", listed(a, m) != nil, len(rest))
 	}
 }
+
+// A warm lease is made with the declared weight (the fill admits and labels it with it), is claimed only by a claimer that declares the
+// same figure, and keeps the weight when it is claimed.
+func TestDockerPoolMemberCarriesTheDeclaredWeightAndOnlyThatClaimerTakesIt(t *testing.T) {
+	a := testApp(t, 8)
+	p, repo := selftestRepo(t, func(b *string) {
+		*b = strings.Replace(*b, `"name": "selftest",`, `"name": "selftest", "weight_mib": 1000,`, 1)
+	})
+	if p.WeightMiB != 1000 {
+		t.Fatalf("the test profile must declare 1000: %d", p.WeightMiB)
+	}
+	undeclared := p // the same checkout and services, no declared weight: another pool key
+	undeclared.WeightMiB = 0
+	// the fill leaves room for a lease that would claim the member: a warm lease of 1000 and a claimer of 1000 do not fit in 1400, two of 400 do
+	if _, err := a.EnsureGolden(p, repo); err != nil {
+		t.Fatal(err)
+	}
+	others, _, err := a.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.VMMiB = vmReserveMiB + budgeted(others) + 1000 + 400
+	if ids, err := a.Fill(FillOpts{Profile: p, RepoDir: repo, N: 1, TTL: 12 * time.Hour}); err != nil || len(ids) != 0 {
+		t.Fatalf("a fill at the declared 1000 must find no room for a warm lease and its claimer: made %v (%v)", ids, err)
+	}
+	a.VMMiB = 0 // the memory is not looked at below
+	m := fillN(t, a, p, repo, 1)[0]
+	if l := listed(a, m); l == nil || l.Weight != 1000 {
+		t.Fatalf("the member is budgeted the declared figure: %+v", l)
+	}
+	cold, err := a.Up(UpOpts{Profile: undeclared, RepoDir: repo, TTL: time.Hour, OwnerPID: os.Getpid()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cold.ID == m {
+		t.Fatalf("a claimer that declares nothing took the member made at 1000")
+	}
+	tags, _, err := a.goldenTags(undeclared, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := leaseWeightWithData(undeclared, a.goldenDataMiB(undeclared, tags)); want >= 1000 || func() bool { l := listed(a, cold.ID); return l == nil || l.Weight != want }() {
+		t.Fatalf("a lease of the profile without the field keeps the weight its limits and data give (%d, below the declared 1000): %+v", want, listed(a, cold.ID))
+	}
+	res, err := a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: time.Hour, OwnerPID: os.Getpid()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.ID != m {
+		t.Fatalf("a claimer that declares the same figure must take the member %s, it made %s", m, res.ID)
+	}
+	if l := listed(a, res.ID); l == nil || !l.Claimed || l.Weight != 1000 {
+		t.Fatalf("a claimed lease keeps the weight it was made with: %+v", l)
+	}
+	// the control of the refused fill: the same VM, the same checkout, no declared weight: there is room
+	a.VMMiB = vmReserveMiB + budgeted(func() []Lease { l, _, _ := a.List(); return l }()) + 1000 + 400
+	if ids, err := a.Fill(FillOpts{Profile: undeclared, RepoDir: repo, N: 1, TTL: 12 * time.Hour}); err != nil || len(ids) != 1 {
+		t.Fatalf("without the declared weight the same fill finds room: made %v (%v)", ids, err)
+	}
+}

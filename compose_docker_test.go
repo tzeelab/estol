@@ -325,3 +325,27 @@ func TestDockerComposeExample(t *testing.T) {
 		t.Errorf("%v %s", err, out)
 	}
 }
+
+// A compose lease is budgeted at least what the profile declares, and the next one is refused by it.
+func TestDockerComposeLeaseIsBudgetedAtLeastWhatTheProfileDeclares(t *testing.T) {
+	needCompose(t)
+	a := testApp(t, 4)
+	file := "services:\n  main_db:\n    image: redis:7-alpine\n    healthcheck: {test: [\"CMD\", \"redis-cli\", \"ping\"]}\n"
+	p, repo := composeRepo(t, file, `{"name":"selftest","weight_mib":1000,"compose":{"files":["c.yml"],"services":{"db":{"service":"main_db","memory":"64m"}}}}`)
+	others, _, err := a.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.VMMiB = vmReserveMiB + budgeted(others) + 1000 + 400 // room for one declared lease, not for two
+	r1, err := a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: time.Hour, OwnerPID: os.Getpid(), Wait: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Down(r1.ID)
+	if l, _ := a.Find(r1.ID); l == nil || l.Weight != 1000 {
+		t.Fatalf("the compose lease must carry the declared budget: %+v", l)
+	}
+	if _, err := a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: time.Hour, OwnerPID: os.Getpid()}); err == nil || !strings.Contains(err.Error(), "no capacity") || !strings.Contains(err.Error(), "budgeted 1000 MiB") {
+		t.Fatalf("a second declared compose lease must be refused with the numbers, got %v", err)
+	}
+}

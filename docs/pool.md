@@ -33,7 +33,7 @@ estol run --pool N -- CMD ARGS          (or ESTOL_POOL=N in the environment)
 
 A claim happens inside `up` and `run`, before a cold start is considered. It takes the oldest warm lease for which all of this holds:
 
-- same profile name, services, ports and images, and the same golden images, which carry the files of `key_paths` and `init_sql_files`: the warm lease is what a cold start would make now. After you change a fixture file the old warm leases no longer match, and the next claim starts cold until a refill makes new ones;
+- same profile name, services, ports and images, the same golden images, which carry the files of `key_paths` and `init_sql_files`, and the same `weight_mib` where it makes a lease weigh more than its memory limits do: the warm lease is what a cold start would make now. After you change a fixture file the old warm leases no longer match, and the next claim starts cold until a refill makes new ones;
 - every container is paused;
 - its labels give it at least as long to live as the claim's `--ttl`, so no other estol process reaps the claimed lease before the claim expires;
 - the host ports it reserved are still free, and not used by another lease.

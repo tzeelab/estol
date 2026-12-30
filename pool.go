@@ -387,8 +387,16 @@ func poolEligible(p Profile) error {
 }
 
 // poolKey says which claimer a member is good for: same profile name, same services, same images (by id), same golden images
-// (which carry the content of key_paths), same number of reserved ports. p must be the profile before ports are picked.
+// (which carry the content of key_paths), same number of reserved ports, and the weight_mib the profile declares when that is above its weight by
+// limits. p must be the profile before ports are picked.
 func (a *App) poolKey(p Profile, golden, imageIDs map[string]string) string {
+	// A declared weight that is no more than the weight by limits changes no budget and does not split the pool. The data of the golden
+	// images is not read here, so two declared figures above the limits split it even when the data makes both weigh the same: a claim
+	// lost, never a wrong one.
+	declared := 0
+	if p.WeightMiB > leaseWeightByLimits(p) {
+		declared = p.WeightMiB
+	}
 	doc := struct {
 		V      int
 		Name   string
@@ -396,7 +404,8 @@ func (a *App) poolKey(p Profile, golden, imageIDs map[string]string) string {
 		Images map[string]string
 		Golden map[string]string
 		Ports  int
-	}{1, p.Name, p.Svcs, imageIDs, golden, p.Ports}
+		Weight int `json:",omitempty"` // a member is budgeted what its profile declared when it was filled: not taken by a claimer that declares more or less
+	}{1, p.Name, p.Svcs, imageIDs, golden, p.Ports, declared}
 	b, _ := json.Marshal(doc) // maps are written in key order
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])[:16]

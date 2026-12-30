@@ -108,20 +108,34 @@ func (c *common) app(log io.Writer) (*App, error) {
 const (
 	leaseBudgetMiB = 400 // between the measured average (about 250 with ten at once) and the heaviest single lease (about 470)
 	vmReserveMiB   = 600
-	maxAutoLeases  = 12 // without ESTOL_MAX, however much memory there is
+	maxAutoLeases  = 12    // without ESTOL_MAX, however much memory there is
+	maxWeightMiB   = 65536 // weight_mib: 64 GiB, more than any VM this runs on; a typo like 1000000 is refused
 )
 
-// leaseWeightMiB is what one lease of the profile is budgeted: leaseBudgetMiB (measured on a Postgres of 768m and a
-// Redis of 128m, 896 MiB of limits) scaled by the memory limits of the profile's services, never below that.
+// leaseWeightMiB is what one lease of the profile is budgeted: leaseWeightByLimits, or the weight_mib the profile declares
+// when that is more. A declared weight is a floor the profile's owner states (a suite that holds more than the default
+// budget); it is not measured, and ESTOL_MAX switches it off with the rest of the memory budget.
 func leaseWeightMiB(p Profile) int {
+	return max(leaseWeightByLimits(p), p.WeightMiB)
+}
+
+// leaseWeightByLimits is leaseBudgetMiB (measured on a Postgres of 768m and a Redis of 128m, 896 MiB of limits) scaled by the
+// memory limits of the profile's services, never below that.
+func leaseWeightByLimits(p Profile) int {
 	sum := 0
 	for _, s := range p.Svcs {
 		sum += memoryMiB(s.Memory)
 	}
-	if w := sum * leaseBudgetMiB / 896; w > leaseBudgetMiB {
-		return w
+	return max(leaseBudgetMiB, sum*leaseBudgetMiB/896)
+}
+
+// declaredNote says that the figure doctor and check print is the one the profile declares, not the one computed from the
+// limits: "" when it is not.
+func declaredNote(p Profile) string {
+	if p.WeightMiB > leaseWeightByLimits(p) {
+		return " (declared by weight_mib in the profile)"
 	}
-	return leaseBudgetMiB
+	return ""
 }
 
 // snapshotProcessShare: the process of a snapshot service holds up to 1/3 of its memory limit besides its data. Measured as
@@ -133,7 +147,7 @@ const snapshotProcessShare = 3
 // holds (dataMiB, by service name): the data is on a tmpfs, so it is in the VM's memory for as long as the lease lives, and
 // the budget by memory limit alone does not see it (MySQL with 700 MiB of data held 861 MiB against a budget of 457). Each
 // snapshot service needs a third of its memory limit plus its data, at most its limit (the tmpfs is inside it); every other
-// service needs its share of the budget by limit; the lease is budgeted the larger of the sum and the budget by limit. A
+// service needs its share of the budget by limit; the lease is budgeted the larger of the sum and leaseWeightMiB (the budget by limit, or the weight_mib the profile declares when that is more). A
 // snapshot service that has no entry (its image is from v0.3.0, which wrote no label) counts by limit only, so a lease of a
 // profile without snapshots, or of the old images, weighs what it always did.
 func leaseWeightWithData(p Profile, dataMiB map[string]int) int {
@@ -871,7 +885,18 @@ func cmdDoctor(args []string) int {
 		for _, sv := range p.Svcs {
 			fmt.Printf("  %-8s %-8s image %-24s %v\n", sv.Name, sv.Kind, sv.Image, map[bool]string{true: "present", false: "MISSING (" + app.D.PullHint(sv.Image) + ")"}[app.D.ImageExists(sv.Image)])
 		}
-		fmt.Printf("  one lease of this profile is budgeted %s%d MiB: %s%d of them fit this VM when nothing else runs (ESTOL_MAX overrides)\n", atLeast(p), leaseWeightMiB(p), map[bool]string{true: "up to "}[atLeast(p) != ""], defaultMaxFor(int(mem*1024), leaseWeightMiB(p)))
+		fmt.Printf("  one lease of this profile is budgeted %s%d MiB%s: %s%d of them fit this VM when nothing else runs (ESTOL_MAX overrides)\n", atLeast(p), leaseWeightMiB(p), declaredNote(p), map[bool]string{true: "up to "}[atLeast(p) != ""], defaultMaxFor(int(mem*1024), leaseWeightMiB(p)))
+		if w, budget := leaseWeightMiB(p), app.VMMiB-vmReserveMiB; app.byMemory() && w > budget {
+			fmt.Printf("  <- more than the %d MiB of this VM that leases may be budgeted: a lease of this profile starts only when no other lease runs, and no other lease starts beside it\n", max(budget, 0))
+		}
+		// the older line above counts leases of 400 MiB; this one adds the count at this profile's weight when that is lower
+		if w, n := leaseWeightMiB(p), defaultMaxFor(int(mem*1024), leaseWeightMiB(p)); Env("MAX") != "" && n < defaultMax(int(mem*1024)) && app.MaxLeases > n {
+			incl := ""
+			if declaredNote(p) != "" {
+				incl = " (the declared weight_mib included)"
+			}
+			fmt.Printf("  <- ESTOL_MAX=%d is above the count that fits at the %d MiB of this profile (%d): with ESTOL_MAX the memory budget%s is not enforced\n", app.MaxLeases, w, n, incl)
+		}
 		app.printGolden(os.Stdout, p, repo, c.goldenCmd(app.D))
 	} else {
 		fmt.Println("profile:", err)
@@ -946,6 +971,6 @@ func cmdCheck(args []string) int {
 	for _, k := range keys {
 		fmt.Printf("  %s=%s\n", k, env[k])
 	}
-	fmt.Printf("a lease is budgeted %s%d MiB\n", atLeast(p), leaseWeightMiB(p))
+	fmt.Printf("a lease is budgeted %s%d MiB%s\n", atLeast(p), leaseWeightMiB(p), declaredNote(p))
 	return 0
 }

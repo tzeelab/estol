@@ -28,6 +28,7 @@ type Profile struct {
 	Compose    *Compose           `json:"compose"`     // take the services from a compose file instead (compose.go)
 	AfterReady [][]string         `json:"after_ready"` // host commands run in the repo once per lease, when its services are ready
 	Ports      int                `json:"ports"`       // free host ports reserved for the agent's own servers: {port0}, {port1}, ...
+	WeightMiB  int                `json:"weight_mib"`  // MiB a lease of this profile is budgeted at least (0: not declared); see leaseWeightMiB
 
 	// older spelling of services pg (postgres) and redis
 	PGImage     string   `json:"pg_image"`
@@ -155,6 +156,9 @@ func (p *Profile) validate() error {
 	}
 	if p.Ports < 0 || p.Ports > 8 {
 		return fmt.Errorf("ports must be 0 to 8")
+	}
+	if p.WeightMiB < 0 || p.WeightMiB > maxWeightMiB {
+		return fmt.Errorf("weight_mib must be between 0 (not declared) and %d", maxWeightMiB)
 	}
 	if err := p.normalise(); err != nil {
 		return err

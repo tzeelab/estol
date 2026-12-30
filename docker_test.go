@@ -1414,3 +1414,43 @@ func TestDockerResetPostgresAndMySQL(t *testing.T) {
 	}
 	golden("at the end")
 }
+
+// A declared weight is what a lease of the profile is budgeted, carries in its label, and what the next lease is refused by.
+func TestDockerDeclaredWeightIsAdmittedAndCarried(t *testing.T) {
+	a := testApp(t, 10)
+	redis := func(extra string) Profile {
+		p, _, err := LoadProfile(write(t, t.TempDir(), "p.json", `{"name":"selftest",`+extra+`"services":{"r":{"kind":"redis","memory":"128m"}}}`), t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	declared, plain := redis(`"weight_mib":1000,`), redis("") // budgets 1000 and 400 MiB
+	others, _, err := a.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.VMMiB = vmReserveMiB + budgeted(others) + 1000 + 400 // room for one declared lease and one plain, not for two declared
+	up := func(p Profile) (*Result, error) {
+		return a.Up(UpOpts{Profile: p, TTL: time.Hour, OwnerPID: os.Getpid()})
+	}
+	d1, err := up(declared)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l, _ := a.Find(d1.ID); l == nil || l.Weight != 1000 {
+		t.Fatalf("the lease must carry the declared budget: %+v", l)
+	}
+	if _, err := up(declared); err == nil || !strings.Contains(err.Error(), "no capacity") || !strings.Contains(err.Error(), "budgeted 1000 MiB") {
+		t.Fatalf("a second declared lease must be refused with the numbers, got %v", err)
+	}
+	p1, err := up(plain)
+	if err != nil {
+		t.Fatalf("a plain lease fits beside the declared one (so the refusal above was the declared figure): %v", err)
+	}
+	if l, _ := a.Find(p1.ID); l == nil || l.Weight != 400 {
+		t.Fatalf("a profile that declares nothing keeps its budget: %+v", l)
+	}
+	a.Down(d1.ID)
+	a.Down(p1.ID)
+}

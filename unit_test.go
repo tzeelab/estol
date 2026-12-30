@@ -2,6 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -1603,7 +1606,7 @@ func fakeDocker(t *testing.T) string {
 [ "$1" = "--context" ] && shift 2
 echo "$*" >> "$FAKE_DOCKER/calls.log"
 case "$1" in
-info) case "$3" in *NCPU*) echo "27.0|4|6191000000|Test OS" ;; *) echo "27.0|6191000000|engine1" ;; esac; exit 0 ;;
+info) case "$3" in *NCPU*) echo "27.0|4|${FAKE_MEM:-6191000000}|Test OS" ;; *) echo "27.0|${FAKE_MEM:-6191000000}|engine1" ;; esac; exit 0 ;;
 ps) exit 0 ;;
 esac
 [ "$1 $2" = "image inspect" ] || exit 1
@@ -1860,5 +1863,270 @@ func TestGoldenCommandsAreQuotedAndNameTheDaemon(t *testing.T) {
 	}
 	if got := (&common{}).goldenCmd(Docker{}); got != "estol golden" {
 		t.Errorf("goldenCmd with nothing = %q", got)
+	}
+}
+
+// weight_mib is a floor the profile declares: below what the limits (and the data) give it changes nothing, above it wins, and it
+// is the only thing that changes a figure: not the golden tag, and not the pool key of a profile that does not declare it.
+func TestDeclaredWeightIsAFloorOnEveryWeight(t *testing.T) {
+	d := t.TempDir()
+	with := func(w int, svcs string) Profile {
+		body := `{"name":"x","services":` + svcs + `}`
+		if w != 0 {
+			body = `{"name":"x","weight_mib":` + strconv.Itoa(w) + `,"services":` + svcs + `}`
+		}
+		return loadJSON(t, d, body)
+	}
+	small := `{"pg":{"kind":"postgres"},"r":{"kind":"redis"}}`            // 400 by limits
+	big := `{"a":{"kind":"postgres","memory":"2g"},"b":{"kind":"mysql"}}` // 1142 by limits
+	for _, c := range []struct {
+		name     string
+		w        int
+		svcs     string
+		data     map[string]int // MiB of data of each snapshot service's golden image; nil: none says anything
+		want     int            // by limits
+		wantData int            // with the data
+	}{
+		{"not declared", 0, small, nil, 400, 400},
+		{"declared below the limits changes nothing", 300, small, nil, 400, 400},
+		{"declared at the limits changes nothing", 400, small, nil, 400, 400},
+		{"declared above wins", 1000, small, nil, 1000, 1000},
+		{"declared below a big profile", 1000, big, nil, 1142, 1142},
+		{"declared at a big profile", 1142, big, nil, 1142, 1142},
+		{"declared above a big profile", 2000, big, nil, 2000, 2000},
+		{"data below the declared", 1000, small, map[string]int{"pg": 100}, 1000, 1000},   // 768/3+100 = 356, and redis 128*400/896 = 57
+		{"data above the declared", 500, small, map[string]int{"pg": 372}, 500, 628 + 57}, // 256+372 = 628
+		{"data above, not declared", 0, small, map[string]int{"pg": 372}, 400, 628 + 57},
+	} {
+		p := with(c.w, c.svcs)
+		if got := leaseWeightMiB(p); got != c.want {
+			t.Errorf("%s: by limits %d, want %d", c.name, got, c.want)
+		}
+		if got := leaseWeightWithData(p, c.data); got != c.wantData {
+			t.Errorf("%s: with data %d, want %d", c.name, got, c.wantData)
+		}
+	}
+	// what doctor and check print says when the figure is the declared one, and only then (at the weight by limits it is not)
+	for _, c := range []struct {
+		w    int
+		svcs string
+		note bool
+	}{{1000, small, true}, {300, small, false}, {400, small, false}, {0, small, false}, {1000, big, false}, {1142, big, false}, {2000, big, true}} {
+		if got := declaredNote(with(c.w, c.svcs)) != ""; got != c.note {
+			t.Errorf("weight_mib %d on %s: note %v, want %v", c.w, c.svcs, got, c.note)
+		}
+	}
+	if defaultMaxFor(5911, leaseWeightMiB(with(1000, small))) != 5 || defaultMaxFor(5911, leaseWeightMiB(with(0, small))) != 12 {
+		t.Errorf("the declared weight must lower the count of leases that fit: %d, %d", defaultMaxFor(5911, 1000), defaultMaxFor(5911, 400))
+	}
+}
+
+func TestWeightMiBIsValidated(t *testing.T) {
+	d := t.TempDir()
+	svc := `"services":{"r":{"kind":"redis"}},`
+	cmp := `"compose":{"files":["c.yml"],"services":{"a":{"memory":"64m"}}},`
+	for _, c := range []struct {
+		body string
+		bad  bool
+	}{
+		{`{"name":"x","weight_mib":0}`, false},
+		{`{"name":"x","weight_mib":1000}`, false},
+		{`{"name":"x","weight_mib":65536}`, false},
+		{`{"name":"x","weight_mib":65537}`, true},
+		{`{"name":"x","weight_mib":-1}`, true},
+		{`{"name":"x","weight_mib":1000000}`, true},
+		{`{"name":"x","weight_mib":"1000"}`, true},
+		{`{"name":"x","weight_mib":1000.5}`, true},
+		{`{"name":"x",` + svc + `"weight_mib":1000}`, false},
+		{`{"name":"x",` + svc + `"weight_mib":65537}`, true},
+		{`{"name":"x",` + svc + `"weight_mib":-5}`, true},
+		{`{"name":"x",` + cmp + `"weight_mib":1000}`, false},
+		{`{"name":"x",` + cmp + `"weight_mib":65537}`, true},
+		{`{"name":"x","pg_image":"postgres:16","weight_mib":1000}`, false}, // the older form of the profile too
+		{`{"name":"x","pg_image":"postgres:16","weight_mib":-1}`, true},
+	} {
+		_, _, err := LoadProfile(write(t, d, ".estol.json", c.body), d)
+		if (err != nil) != c.bad {
+			t.Errorf("%s: err %v, want error %v", c.body, err, c.bad)
+		}
+	}
+	for _, w := range []string{"-5", "65537"} {
+		if _, _, err := LoadProfile(write(t, d, ".estol.json", `{"name":"x","weight_mib":`+w+`}`), d); err == nil || !strings.Contains(err.Error(), "weight_mib must be between 0") {
+			t.Errorf("%s: the error must name the field and the range: %v", w, err)
+		}
+	}
+}
+
+// A golden image does not depend on what a lease is budgeted: declaring a weight must not rebuild any golden image. And the pool key
+// of a profile that does not declare one, or declares no more than its weight by limits, must be what it was before the field
+// existed (a warm lease made by v0.4.3 stays claimable); one that declares more is not taken by a claimer that declares another figure.
+func TestDeclaredWeightChangesNeitherTheGoldenKeyNorTheOldPoolKey(t *testing.T) {
+	d := t.TempDir()
+	repo := t.TempDir()
+	write(t, repo, "db/schema.sql", "create table t (a int);")
+	body := func(extra string) Profile {
+		return loadJSON(t, d, `{"name":"x",`+extra+`"services":{"pg":{"kind":"postgres"}},"migrate":[["true"]],"key_paths":["db"]}`)
+	}
+	plain, declared := body(""), body(`"weight_mib":1000,`)
+	ids := map[string]string{"pg": "sha256:aaa"}
+	k1, err1 := GoldenKey(plain, repo, ids)
+	k2, err2 := GoldenKey(declared, repo, ids)
+	if err1 != nil || err2 != nil || k1 != k2 {
+		t.Errorf("golden key with and without weight_mib: %q %v / %q %v", k1, err1, k2, err2)
+	}
+	a := &App{}
+	img := map[string]string{"pg:16": "sha256:aaa"}
+	old := func(p Profile) string { // poolKey as v0.4.3 wrote it
+		b, _ := json.Marshal(struct {
+			V      int
+			Name   string
+			Svcs   []Svc
+			Images map[string]string
+			Golden map[string]string
+			Ports  int
+		}{1, p.Name, p.Svcs, img, nil, p.Ports})
+		sum := sha256.Sum256(b)
+		return hex.EncodeToString(sum[:])[:16]
+	}
+	for _, p := range []Profile{plain, body(`"weight_mib":300,`), body(`"weight_mib":400,`)} { // 400 by limits: none of these changes a budget
+		if got, want := a.poolKey(p, nil, img), old(p); got != want {
+			t.Errorf("weight_mib %d: the pool key changed: %s, was %s", p.WeightMiB, got, want)
+		}
+	}
+	// the floor is compared with the weight by limits of the profile, not with 400: 1142 by limits here
+	bigBody := func(extra string) Profile {
+		return loadJSON(t, d, `{"name":"x",`+extra+`"services":{"a":{"kind":"postgres","memory":"2g"},"b":{"kind":"mysql"}}}`)
+	}
+	big0 := a.poolKey(bigBody(""), nil, img)
+	for _, w := range []string{"1000", "1142"} {
+		if a.poolKey(bigBody(`"weight_mib":`+w+`,`), nil, img) != big0 {
+			t.Errorf("weight_mib %s is no more than the 1142 by limits: it must not split the pool", w)
+		}
+	}
+	if a.poolKey(bigBody(`"weight_mib":1143,`), nil, img) == big0 {
+		t.Error("weight_mib 1143 is above the 1142 by limits: it must split the pool")
+	}
+	k := a.poolKey(declared, nil, img)
+	if k == a.poolKey(plain, nil, img) || k == a.poolKey(body(`"weight_mib":1100,`), nil, img) || k != a.poolKey(body(`"weight_mib":1000,`), nil, img) {
+		t.Error("a member filled at another declared weight must have another key, and one filled at the same weight the same key")
+	}
+}
+
+// resolveCompose returns the profile with the services of the compose file and everything else as it was: a compose lease is
+// budgeted at least what the profile declares (compose.go calls leaseWeightMiB on what it returns).
+func TestDeclaredWeightSurvivesResolvingACompose(t *testing.T) {
+	dir := t.TempDir()
+	bin := t.TempDir()
+	model := write(t, bin, "model.json", `{"services":{"a":{"image":"i:1"}}}`)
+	script := "#!/bin/sh\n[ \"$1\" = compose ] && { cat \"$FAKE_MODEL\"; exit 0; }\nexit 1\n"
+	if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("FAKE_MODEL", model)
+	for _, c := range []struct{ w, want int }{{0, 400}, {300, 400}, {1000, 1000}} {
+		body := `{"name":"x","compose":{"files":["c.yml"],"services":{"a":{"memory":"64m"}}}}`
+		if c.w != 0 {
+			body = `{"name":"x","weight_mib":` + strconv.Itoa(c.w) + `,"compose":{"files":["c.yml"],"services":{"a":{"memory":"64m"}}}}`
+		}
+		p := loadJSON(t, dir, body)
+		got, _, _, err := Docker{}.resolveCompose(p, dir, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got.Svcs) == 0 || got.WeightMiB != c.w || leaseWeightMiB(got) != c.want {
+			t.Errorf("weight_mib %d: services %d, kept %d, budgeted %d, want %d", c.w, len(got.Svcs), got.WeightMiB, leaseWeightMiB(got), c.want)
+		}
+	}
+}
+
+// estol check says when the figure is the declared one.
+func TestCheckSaysWhenTheBudgetIsDeclared(t *testing.T) {
+	d := t.TempDir()
+	run := func(body string) string {
+		prof := write(t, d, "p.json", body)
+		return captureStdout(t, func() {
+			if code := cmdCheck([]string{"--profile", prof}); code != 0 {
+				t.Errorf("check exited %d for %s", code, body)
+			}
+		})
+	}
+	const note = " (declared by weight_mib in the profile)\n" // the path of the profile is in the output too: look for the note, not the word
+	redis := func(extra string) string { return `{"name":"x",` + extra + `"services":{"r":{"kind":"redis"}}}` }
+	if out := run(redis(`"weight_mib":1000,`)); !strings.Contains(out, "a lease is budgeted 1000 MiB"+note) {
+		t.Errorf("declared above the limits: %q", out)
+	}
+	for _, body := range []string{redis(""), redis(`"weight_mib":300,`), redis(`"weight_mib":400,`)} {
+		if out := run(body); !strings.Contains(out, "a lease is budgeted 400 MiB\n") || strings.Contains(out, "declared by weight_mib") {
+			t.Errorf("%s: %q", body, out)
+		}
+	}
+	if out := run(`{"name":"x","weight_mib":1000,"services":{"pg":{"kind":"postgres"}}}`); !strings.Contains(out, "a lease is budgeted at least 1000 MiB"+note) {
+		t.Errorf("a profile with a snapshot service is budgeted at least: %q", out)
+	}
+}
+
+// estol doctor prints the same figure with the VM's count, warns when the figure is more than the VM can budget, and warns when
+// ESTOL_MAX would switch the declared weight off.
+func TestDoctorSaysWhenTheBudgetIsDeclaredAndCountsWithIt(t *testing.T) {
+	fakeDocker(t) // 6191000000 bytes: 5904 MiB, 5304 to budget
+	t.Setenv("ESTOL_STATE", t.TempDir())
+	t.Setenv("ESTOL_CONFIG", write(t, t.TempDir(), "off.json", "{}"))
+	for _, v := range []string{"ESTOL_CONTEXT", "ESTOL_DOCKER_HOST", "AGENTBED_CONTEXT", "AGENTBED_DOCKER_HOST", "DOCKER_HOST", "ESTOL_MAX", "AGENTBED_MAX"} {
+		t.Setenv(v, "")
+	}
+	repo := t.TempDir()
+	redis := func(extra string) string { return `{"name":"x",` + extra + `"services":{"r":{"kind":"redis"}}}` }
+	over := "<- more than the 5304 MiB of this VM that leases may be budgeted"
+	older := "ESTOL_MAX=%s is above that: a busy suite" // the line about leases of 400 MiB
+	newer := func(max, w, n, incl string) string {
+		return "ESTOL_MAX=" + max + " is above the count that fits at the " + w + " MiB of this profile (" + n + "): with ESTOL_MAX the memory budget" + incl + " is not enforced"
+	}
+	const decl = " (the declared weight_mib included)"
+	pg := `{"name":"x","weight_mib":1000,"services":{"pg":{"kind":"postgres"},"r":{"kind":"redis"}}}`
+	for _, c := range []struct {
+		body, max, mem string
+		want, not      []string
+	}{
+		{redis(`"weight_mib":1000,`), "", "", []string{"one lease of this profile is budgeted 1000 MiB (declared by weight_mib in the profile): 5 of them fit this VM"}, []string{over, "ESTOL_MAX="}},
+		{redis(`"weight_mib":300,`), "", "", []string{"one lease of this profile is budgeted 400 MiB: 12 of them fit this VM"}, []string{over, "declared"}},
+		{redis(`"weight_mib":400,`), "", "", []string{"one lease of this profile is budgeted 400 MiB: 12 of them fit this VM"}, []string{over, "declared"}},
+		{redis(""), "", "", []string{"one lease of this profile is budgeted 400 MiB: 12 of them fit this VM"}, []string{over, "declared"}},
+		{pg, "", "", []string{"budgeted at least 1000 MiB (declared by weight_mib in the profile): up to 5 of them fit this VM"}, []string{over}},
+		// a weight above the budget (5304) is said, the budget itself is not: the line is for a lease that cannot share the VM
+		{redis(`"weight_mib":6400,`), "", "", []string{"budgeted 6400 MiB (declared by weight_mib in the profile): 1 of them fit this VM", over + ": a lease of this profile starts only when no other lease runs"}, nil},
+		{redis(`"weight_mib":5305,`), "", "", []string{over}, nil},
+		{redis(`"weight_mib":5304,`), "", "", []string{"budgeted 5304 MiB (declared by weight_mib in the profile): 1 of them fit this VM"}, []string{over}},
+		// ESTOL_MAX switches the memory check off: nothing starts "only when alone" any more, so the over-VM line must not be printed
+		{redis(`"weight_mib":6400,`), "11", "", []string{newer("11", "6400", "1", decl)}, []string{over, "starts only when no other lease runs"}},
+		// ESTOL_MAX above the count at the profile's weight: said with the count; also with the older line when it is above that too
+		{redis(`"weight_mib":1000,`), "11", "", []string{newer("11", "1000", "5", decl)}, []string{over, fmt.Sprintf(older, "11")}},
+		{redis(`"weight_mib":1000,`), "20", "", []string{newer("20", "1000", "5", decl), fmt.Sprintf(older, "20")}, []string{over}},
+		{redis(`"weight_mib":1000,`), "5", "", nil, []string{"ESTOL_MAX=5 is above"}},                                        // equal to the count: no warning
+		{redis(`"weight_mib":400,`), "20", "", []string{fmt.Sprintf(older, "20")}, []string{"is above the count that fits"}}, // 12 is what binds: the older line says it
+		{redis(""), "11", "", nil, []string{"ESTOL_MAX=11 is above"}},                                                        // 11 is below the 12 that fit by limits
+		// a profile with big limits and no weight_mib: the ESTOL_MAX line must not name a field it does not have
+		{`{"name":"x","services":{"a":{"kind":"redis","memory":"2g"},"b":{"kind":"redis","memory":"2g"}}}`, "11", "", []string{newer("11", "1828", "2", "")}, []string{"weight_mib", over}},
+		// the VM's size is not known: nothing is known about how many fit, and nothing is claimed
+		{redis(`"weight_mib":1000,`), "5", "0", nil, []string{"is above the count that fits", over}},
+	} {
+		t.Setenv("ESTOL_MAX", c.max)
+		t.Setenv("FAKE_MEM", c.mem)
+		prof := write(t, repo, "p.json", c.body)
+		var rc int
+		out := captureStdout(t, func() { rc = cmdDoctor([]string{"--profile", prof}) })
+		if rc != 0 {
+			t.Errorf("%s (ESTOL_MAX %q): rc %d:\n%s", c.body, c.max, rc, out)
+		}
+		for _, w := range c.want {
+			if !strings.Contains(out, w) {
+				t.Errorf("%s (ESTOL_MAX %q): want %q in:\n%s", c.body, c.max, w, out)
+			}
+		}
+		for _, n := range c.not {
+			if strings.Contains(out, n) {
+				t.Errorf("%s (ESTOL_MAX %q): %q must not be in:\n%s", c.body, c.max, n, out)
+			}
+		}
 	}
 }
