@@ -1454,3 +1454,96 @@ func TestDockerDeclaredWeightIsAdmittedAndCarried(t *testing.T) {
 	a.Down(d1.ID)
 	a.Down(p1.ID)
 }
+
+// The learned weight, end to end on a real daemon: a lease that ends is read through `docker exec ... cat memory.peak`, the figure
+// is kept, and the next leases of the profile are budgeted at it. Redis with a 1 GiB limit (weight by limits 457 MiB) so that a
+// learned figure can be above it; the readings of the other tests' leases are not in this state dir.
+func TestDockerLearnedWeight(t *testing.T) {
+	a := testApp(t, 12)
+	p, _, err := LoadProfile(write(t, t.TempDir(), "p.json", `{"name":"selftest","services":{"r":{"kind":"redis","memory":"1g"}}}`), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	others, _, err := a.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.VMMiB = vmReserveMiB + budgeted(others) + 2900 // room for 2900 MiB of leases
+	up := func() (*Result, error) { return a.Up(UpOpts{Profile: p, TTL: time.Hour, OwnerPID: os.Getpid()}) }
+	idle := func() (ids []string, err error) { // idle leases until the first refusal
+		for len(ids) < 20 {
+			r, e := up()
+			if e != nil {
+				return ids, e
+			}
+			ids = append(ids, r.ID)
+		}
+		return ids, nil
+	}
+	downAll := func(ids []string) {
+		for _, id := range ids {
+			a.Down(id)
+		}
+	}
+	// (a) nothing learned: 2900 / 457 leases
+	ids, _ := idle()
+	if want := 2900 / 457; len(ids) != want {
+		t.Errorf("without a file: %d idle leases, want %d", len(ids), want)
+	}
+	downAll(ids)
+	if _, err := os.Stat(a.learnedPath()); err == nil {
+		t.Fatal("a learned file exists before any lease ended through Release")
+	}
+	// (b) a lease that writes keys: Release reads about what the container's own memory.peak says
+	r, err := up()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := svcContainer(r.ID, "r")
+	if _, err := a.D.Run(2*time.Minute, "exec", c, "redis-benchmark", "-q", "-t", "set", "-d", "500", "-r", "100000", "-n", "100000"); err != nil {
+		t.Fatalf("redis-benchmark: %v", err)
+	}
+	peak, err := a.D.Run(10*time.Second, "exec", c, "cat", peakFile)
+	if err != nil {
+		t.Skipf("no %s in the container (a kernel before 5.19 or cgroup v1: estol reads nothing there): %v", peakFile, err)
+	}
+	want, _ := parsePeak(peak)
+	if err := a.Release(r.ID); err != nil {
+		t.Fatal(err)
+	}
+	today := time.Now().UTC().Unix() / 86400
+	got := a.readLearned().Profiles[learnKey("selftest", []string{"r"})][today]
+	if wantMiB := int(want >> 20); got < 20 || got < wantMiB || got > wantMiB+3 {
+		t.Errorf("recorded %d MiB, the container said %d MiB just before", got, wantMiB)
+	}
+	// (c) a synthetic 640 MiB reading: leases are budgeted at 660 (640 + 3%), so 2900 / 660 of them fit and the next one is refused by name
+	a.recordPeak(learnKey("selftest", []string{"r"}), 640, time.Now())
+	ids, err = idle()
+	if n := 2900 / 660; len(ids) != n {
+		t.Errorf("with 640 learned: %d idle leases, want %d", len(ids), n)
+	}
+	if err == nil || !strings.Contains(err.Error(), "no capacity") || !strings.Contains(err.Error(), "660 MiB") {
+		t.Errorf("the refusal must name the learned weight: %v", err)
+	}
+	for _, id := range ids {
+		if l, _ := a.Find(id); l == nil || l.Weight != 660 {
+			t.Errorf("lease %s: %+v, want weight 660", id, l)
+		}
+	}
+	downAll(ids)
+	// (d) ESTOL_MAX: nothing is read, nothing is written
+	before, _ := os.ReadFile(a.learnedPath())
+	fixed := *a
+	fixed.MaxFixed = true
+	r, err = fixed.Up(UpOpts{Profile: p, TTL: time.Hour, OwnerPID: os.Getpid()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.D.Run(30*time.Second, "exec", svcContainer(r.ID, "r"), "redis-benchmark", "-q", "-t", "set", "-n", "20000")
+	if err := fixed.Release(r.ID); err != nil {
+		t.Fatal(err)
+	}
+	if after, _ := os.ReadFile(a.learnedPath()); string(after) != string(before) {
+		t.Errorf("ESTOL_MAX changed the file: %s -> %s", before, after)
+	}
+}

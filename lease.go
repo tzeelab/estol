@@ -919,34 +919,36 @@ func (a *App) hostEnv(env map[string]string) map[string]string {
 	return out
 }
 
-// admit waits until a lease of `weight` MiB may start. It returns with the admission lock held, the leases there are and the
-// golden builds in progress (they hold host ports too).
-func (a *App) admit(weight int, wait time.Duration, evictWarm bool) (*Lock, []Lease, []Lease, error) {
+// admit waits until a lease of `weightOf()` MiB may start; the weight is asked again on every pass, under the lock (a lease that ends
+// while this one waits may have taught the budget a larger figure), and the one that was admitted is returned. It returns with the
+// admission lock held, the leases there are and the golden builds in progress (they hold host ports too).
+func (a *App) admit(weightOf func() int, wait time.Duration, evictWarm bool) (*Lock, []Lease, []Lease, int, error) {
 	deadline := time.Now().Add(wait)
 	for {
 		lk, err := LockFile(a.State+"/admit.lock", 2*time.Minute, a.Stop)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, 0, err
 		}
+		weight := weightOf()
 		a.Reap(time.Now()) // every pass: a waiter frees what died or expired while it waited
 		leases, builds, err := a.List()
 		if err != nil {
 			lk.Unlock()
-			return nil, nil, nil, err
+			return nil, nil, nil, 0, err
 		}
 		why := a.refusal(leases, weight)
 		if why != "" && evictWarm {
 			leases, why = a.evict(leases, weight, why)
 		}
 		if why == "" {
-			return lk, leases, builds, nil
+			return lk, leases, builds, weight, nil
 		}
 		lk.Unlock()
 		if a.stopped() {
-			return nil, nil, nil, errInterrupted
+			return nil, nil, nil, 0, errInterrupted
 		}
 		if time.Now().After(deadline) {
-			return nil, nil, nil, fmt.Errorf("no capacity: %s (estol ls shows who holds them; wait with --wait, or estol gc)%s", why, a.MaxNote)
+			return nil, nil, nil, 0, fmt.Errorf("no capacity: %s (estol ls shows who holds them; wait with --wait, or estol gc)%s", why, a.MaxNote)
 		}
 		time.Sleep(2 * time.Second)
 	}
@@ -1005,8 +1007,8 @@ func (a *App) upServices(o UpOpts) (*Result, error) {
 		return nil, err
 	}
 	extra := a.volumeSets(p, golden)
-	weight := leaseWeightWithData(p, a.goldenDataMiB(p, golden))
-	lk, leases, builds, err := a.admit(weight, o.Wait, !o.Pool) // a warm lease being made never takes another one's place: it is a cache, not a reservation
+	data := a.goldenDataMiB(p, golden)
+	lk, leases, builds, weight, err := a.admit(func() int { return a.budgetFor(p, data) }, o.Wait, !o.Pool) // a warm lease being made never takes another one's place: it is a cache, not a reservation
 	if err != nil {
 		return nil, err
 	}

@@ -21,6 +21,7 @@ VM=${VM:-${ESTOL_VM:-${AGENTBED_VM:-agentbed}}}; N=${N:-10}; REPS=${REPS:-3}; HO
 GROUPS_LIST=${GROUPS_LIST:?GROUPS_LIST: test group names, separated by spaces}; TEST_CMD=${TEST_CMD:?TEST_CMD: a shell snippet that runs one group, $1 = the group name}
 PROFILE=$(cd "$(dirname "$PROFILE")" && pwd)/$(basename "$PROFILE")
 mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd); tmp=$(mktemp -d) || exit 2; trap 'touch "$tmp/stop"; rm -rf "$tmp"' EXIT
+export ESTOL_STATE=${ESTOL_STATE:-$tmp/state}; mkdir -p "$ESTOL_STATE"  # a state dir of its own: estol keeps what earlier leases peaked at there and budgets the next ones by it, which would change the later repetitions
 export BENCH_TMP=$tmp
 now() { perl -MTime::HiRes=time -e 'printf "%.6f\n", time'; }  # not python: its start-up time would sit inside every interval
 status_set() { grep -E '^\s*--- (PASS|FAIL|SKIP): ' "$1" | sed -E 's/ \([0-9.]+s\)//; s/^\s+//' | sort; }

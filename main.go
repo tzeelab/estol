@@ -564,7 +564,7 @@ func cmdRun(args []string) int {
 				}
 			}
 		}
-		if err := app.Down(res.ID); err != nil && err != errNoLease {
+		if err := app.Release(res.ID); err != nil && err != errNoLease {
 			fmt.Fprintf(os.Stderr, "estol: release of %s failed (retry: estol down %s; the next up or gc removes it once the TTL has passed): %v\n", res.ID, res.ID, err)
 		}
 		// the release is the moment to make the next warm lease: in a process of its own, and only for a run that ended by itself
@@ -747,8 +747,9 @@ func cmdDown(args []string) int {
 		}
 	}
 	rc := 0
+	readUntil := time.Now().Add(peakBudget) // the peaks of all the leases are read within this, however many there are
 	for _, id := range ids {
-		if err := app.Down(id); err == errNoLease {
+		if err := app.ReleaseUntil(id, readUntil); err == errNoLease {
 			fmt.Fprintf(os.Stderr, "estol: no lease %s on %s (--context, --host or the config file say where else to look)\n", id, app.D.Where())
 			rc = 1
 		} else if err != nil {
@@ -885,12 +886,14 @@ func cmdDoctor(args []string) int {
 		for _, sv := range p.Svcs {
 			fmt.Printf("  %-8s %-8s image %-24s %v\n", sv.Name, sv.Kind, sv.Image, map[bool]string{true: "present", false: "MISSING (" + app.D.PullHint(sv.Image) + ")"}[app.D.ImageExists(sv.Image)])
 		}
-		fmt.Printf("  one lease of this profile is budgeted %s%d MiB%s: %s%d of them fit this VM when nothing else runs (ESTOL_MAX overrides)\n", atLeast(p), leaseWeightMiB(p), declaredNote(p), map[bool]string{true: "up to "}[atLeast(p) != ""], defaultMaxFor(int(mem*1024), leaseWeightMiB(p)))
-		if w, budget := leaseWeightMiB(p), app.VMMiB-vmReserveMiB; app.byMemory() && w > budget {
+		w := app.budgetFor(p, nil) // what a lease of this profile is budgeted: the declared figure, or the larger one learned from earlier leases
+		fmt.Printf("  one lease of this profile is budgeted %s%d MiB%s: %s%d of them fit this VM when nothing else runs (ESTOL_MAX overrides)\n", atLeast(p), w, app.weightNote(p), map[bool]string{true: "up to "}[atLeast(p) != ""], defaultMaxFor(int(mem*1024), w))
+		fmt.Println("  " + app.learnedLine(p))
+		if budget := app.VMMiB - vmReserveMiB; app.byMemory() && w > budget {
 			fmt.Printf("  <- more than the %d MiB of this VM that leases may be budgeted: a lease of this profile starts only when no other lease runs, and no other lease starts beside it\n", max(budget, 0))
 		}
 		// the older line above counts leases of 400 MiB; this one adds the count at this profile's weight when that is lower
-		if w, n := leaseWeightMiB(p), defaultMaxFor(int(mem*1024), leaseWeightMiB(p)); Env("MAX") != "" && n < defaultMax(int(mem*1024)) && app.MaxLeases > n {
+		if n := defaultMaxFor(int(mem*1024), w); Env("MAX") != "" && n < defaultMax(int(mem*1024)) && app.MaxLeases > n {
 			incl := ""
 			if declaredNote(p) != "" {
 				incl = " (the declared weight_mib included)"

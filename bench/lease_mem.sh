@@ -17,6 +17,7 @@ TEST_CMD=${TEST_CMD:?TEST_CMD: a shell snippet that runs the tests, $1 = GROUP}
 PROFILE=$(cd "$(dirname "$PROFILE")" && pwd)/$(basename "$PROFILE")
 mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd); cd "$REPO" || exit 2
 tmp=$(mktemp -d) || exit 2; trap 'touch "$tmp/stop"; rm -rf "$tmp"' EXIT
+export ESTOL_STATE=${ESTOL_STATE:-$tmp/state}; mkdir -p "$ESTOL_STATE"  # a state dir of its own: estol keeps what earlier leases peaked at there and budgets the next ones by it, which would change the later repetitions
 echo "# $(date -u +%FT%TZ) group=$GROUP runs=$RUNS one lease at a time, samples ~1/s of the lease's containers"
 "$AB" golden --profile "$PROFILE" 2>/dev/null | tail -1
 for r in $(seq 1 "$RUNS"); do

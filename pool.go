@@ -744,9 +744,10 @@ func (a *App) Fill(o FillOpts) ([]string, error) {
 		return nil, err
 	}
 	tags, _, _ := a.goldenTags(p, o.RepoDir) // fillKey has just found them
-	weight := leaseWeightWithData(p, a.goldenDataMiB(p, tags))
+	data := a.goldenDataMiB(p, tags)
 	checkout := checkoutID(o.RepoDir)
-	room := func(ls []Lease) string { return a.refusal(append(slices.Clone(ls), Lease{Weight: weight}), weight) }
+	// the weight is read for every member: a lease that ends while the pool is filled may have taught the budget a larger figure, and Up reads it again
+	room := func(ls []Lease) string { return a.poolRoom(p, data, ls) }
 	made := 0 // one call makes at most N members: members that do not outlive a claim are removed and made again only by the next call
 	for {
 		leases, _, err := a.List()
@@ -818,6 +819,13 @@ func (a *App) Fill(o FillOpts) ([]string, error) {
 			return members, errInterrupted
 		}
 	}
+}
+
+// poolRoom says why one more member of the profile would leave no room for a lease of it, "" when there is room. It is asked for every member
+// with the weight as it is then: a lease that ends meanwhile may have taught the budget a larger figure.
+func (a *App) poolRoom(p Profile, data map[string]int, ls []Lease) string {
+	weight := a.budgetFor(p, data)
+	return a.refusal(append(slices.Clone(ls), Lease{Weight: weight}), weight)
 }
 
 // Drain removes the warm leases nobody holds of the profile that were made for this checkout, whatever their key, and tells the refills of this

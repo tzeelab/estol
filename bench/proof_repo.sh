@@ -17,6 +17,7 @@ REPO=${1:?usage: proof_repo.sh REPO_DIR PROFILE_FILE OUT_DIR (env GROUPS_LIST, T
 GROUPS_LIST=${GROUPS_LIST:?GROUPS_LIST: test group names, separated by spaces}; TEST_CMD=${TEST_CMD:?TEST_CMD: a shell snippet that runs one group, $1 = the group name}
 PROFILE=$(cd "$(dirname "$PROFILE")" && pwd)/$(basename "$PROFILE")
 mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd); cd "$REPO" || exit 2
+export ESTOL_STATE=${ESTOL_STATE:-$OUT/state}; mkdir -p "$ESTOL_STATE"  # a state dir of its own: estol keeps what earlier leases peaked at there and budgets the next ones by it, which would change the later phases
 now() { perl -MTime::HiRes=time -e 'printf "%.6f\n", time'; }  # not python: its start-up time would sit inside every interval
 run_group() { # $1 group, $2 label -> log file, prints seconds
   local g=$1 label=$2 t0 t1

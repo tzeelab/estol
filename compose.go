@@ -582,8 +582,7 @@ func (a *App) upCompose(o UpOpts) (*Result, error) {
 	major, _, _ := strings.Cut(v, ".")
 	fastStart := atoi(major) >= 25
 
-	weight := leaseWeightMiB(p)
-	lk, leases, builds, err := a.admit(weight, o.Wait, true)
+	lk, leases, builds, weight, err := a.admit(func() int { return a.budgetFor(p, nil) }, o.Wait, true)
 	if err != nil {
 		return nil, err
 	}
