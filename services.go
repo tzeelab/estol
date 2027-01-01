@@ -50,6 +50,18 @@ type Svc struct {
 	once    bool   // kind compose: a job, which ends before the lease is ready
 }
 
+// runNames are the names of the services that run in a lease: all of them, but for a compose profile a job (once), which has ended when the
+// lease is ready. It is the services label of the lease (its Want) and what a learned reading is kept and looked up under (learnKey).
+func (p Profile) runNames() []string {
+	var n []string
+	for _, s := range p.Svcs {
+		if !s.once {
+			n = append(n, s.Name)
+		}
+	}
+	return n
+}
+
 var (
 	svcNameRe = regexp.MustCompile(`^[a-z][a-z0-9]{0,11}$`)
 	imageRe   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,199}$`)

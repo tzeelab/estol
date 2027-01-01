@@ -961,3 +961,37 @@ func TestLearnedLineWhenTheVMIsUnknown(t *testing.T) {
 		t.Errorf("VM memory unknown: %q", got)
 	}
 }
+
+// The readings of a compose lease are kept under the services that run (its Want leaves out a job, a service that is "once"), so the figure
+// is looked up under the same names: a profile with a job must not look for a key that no lease writes.
+func TestLearnedMiBLeavesOutTheJobsOfACompose(t *testing.T) {
+	p := Profile{Name: "shop", Svcs: []Svc{{Name: "web", Memory: "512m"}, {Name: "db", Memory: "512m"}, {Name: "migrate", Memory: "64m", once: true}}}
+	a := newLearnApp(t)
+	a.recordPeak(learnKey("shop", []string{"web", "db"}), 700, time.Now()) // what Release writes for a lease whose Want is web, db
+	if w := a.learnedMiB(p); w != 721 {
+		t.Errorf("a profile with a job: learnedMiB %d, want 721", w)
+	}
+	if w := a.budgetFor(p, nil); w != 721 {
+		t.Errorf("a profile with a job: budgetFor %d, want 721", w)
+	}
+	a.recordPeak(learnKey("shop", []string{"web", "db"}), 1000, time.Now())
+	if w := a.learnedMiB(p); w != 1030 { // the cap counts the job's 64m limit too (1088, not 1024), as leaseWeightByLimits does
+		t.Errorf("a reading of 1000: learnedMiB %d, want 1030", w)
+	}
+}
+
+// The two halves meet: a lease whose services label leaves the job out is read when it ends, and learnedMiB finds that reading for the
+// profile that has the job.
+func TestLearnedMiBFindsWhatAComposeLeaseWithAJobWrote(t *testing.T) {
+	id := "0a1b2c3d"
+	rows := []string{psRow(id, "web", "web,db", "shop", "running"), psRow(id, "db", "web,db", "shop", "running"), psRow(id, "migrate", "web,db", "shop", "exited")}
+	leaseDocker(t, rows, map[string]string{"agentbed-" + id + "-web": "367001600", "agentbed-" + id + "-db": "367001600"}) // 350 MiB each
+	a := newLearnApp(t)
+	if err := a.Release(id); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	p := Profile{Name: "shop", Svcs: []Svc{{Name: "web", Memory: "512m"}, {Name: "db", Memory: "512m"}, {Name: "migrate", Memory: "64m", once: true}}}
+	if w := a.learnedMiB(p); w != 721 {
+		t.Errorf("learnedMiB %d after a lease with a job was read, want 721 (700 + 3%%); file %v", w, a.readLearned().Profiles)
+	}
+}

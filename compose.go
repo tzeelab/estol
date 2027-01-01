@@ -625,10 +625,8 @@ func (a *App) upCompose(o UpOpts) (*Result, error) {
 	var chain time.Duration // at worst each service starts only when the one before it is ready
 	for _, s := range p.Svcs {
 		chain += time.Duration(s.ReadyTimeout) * time.Second
-		if !s.once { // a job that has ended is not a missing service
-			l.Want = append(l.Want, s.Name)
-		}
 	}
+	l.Want = p.runNames() // a job that has ended is not a missing service; the learned weight is kept under these names (learnKey)
 	if len(l.Want) == 0 {
 		return nil, fmt.Errorf("compose: every service is a job (once): nothing would run in the lease")
 	}

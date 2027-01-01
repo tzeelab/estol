@@ -349,3 +349,41 @@ func TestDockerComposeLeaseIsBudgetedAtLeastWhatTheProfileDeclares(t *testing.T)
 		t.Fatalf("a second declared compose lease must be refused with the numbers, got %v", err)
 	}
 }
+
+// A compose profile with a job (a service that is "once") is budgeted at the learned figure: the readings are kept under the services
+// that run, and the figure is looked up under them.
+func TestDockerComposeLearnedWeightLeavesOutTheJob(t *testing.T) {
+	needCompose(t)
+	a := testApp(t, 4)
+	others, _, err := a.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.VMMiB = vmReserveMiB + budgeted(others) + 2000 // the learned figure is only used when the budget follows the VM's memory
+	file := "services:\n  main_db:\n    image: redis:7-alpine\n    healthcheck: {test: [\"CMD\", \"redis-cli\", \"ping\"]}\n" +
+		"  seed:\n    image: redis:7-alpine\n    command: [\"redis-cli\", \"-h\", \"main_db\", \"set\", \"seeded\", \"yes\"]\n    depends_on: {main_db: {condition: service_healthy}}\n"
+	p, repo := composeRepo(t, file, `{"name":"selftest","compose":{"files":["c.yml"],"services":{"db":{"service":"main_db","memory":"1g"},"seed":{"memory":"64m","once":true}}}}`)
+	r0, err := a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: time.Hour, OwnerPID: os.Getpid(), Wait: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.D.Run(10*time.Second, "exec", svcContainer(r0.ID, "db"), "cat", peakFile); err != nil {
+		a.Down(r0.ID)
+		t.Skipf("no %s in the container (a kernel before 5.19 or cgroup v1: estol reads nothing there): %v", peakFile, err)
+	}
+	if err := a.Release(r0.ID); err != nil { // a real lease with a real job container: what is read is kept under db, not under db and seed
+		t.Fatal(err)
+	}
+	if got := a.readLearned().Profiles; len(got[learnKey("selftest", []string{"db"})]) == 0 || len(got[learnKey("selftest", []string{"db", "seed"})]) != 0 {
+		t.Fatalf("the reading of a lease with a job must be kept under the services that run: %v", got)
+	}
+	a.recordPeak(learnKey("selftest", []string{"db"}), 640, time.Now()) // above what the idle lease read, for a weight to check
+	r, err := a.Up(UpOpts{Profile: p, RepoDir: repo, TTL: time.Hour, OwnerPID: os.Getpid(), Wait: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Down(r.ID)
+	if l, _ := a.Find(r.ID); l == nil || l.Weight != 660 {
+		t.Fatalf("the compose lease must be budgeted at the learned 640 + 3%% = 660: %+v", l)
+	}
+}

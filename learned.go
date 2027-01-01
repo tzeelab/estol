@@ -6,7 +6,7 @@ package main
 // that holds more than that is only seen after it has run, and by then a burst of leases has been admitted at the old number
 // (a lease holds a fraction of its peak when it is admitted, so reading it then protects nothing). The only thing that
 // exists before the burst is what earlier leases of the same profile did. So when a lease ends, estol reads memory.peak of each
-// of its running containers, adds them, and keeps the largest sum of each day under the profile's name and service names; the
+// of its running containers, adds them, and keeps the largest sum of each day under the profile's name and the names of the services that run; the
 // next lease is budgeted at least that, plus a margin, at most what its services' memory limits allow.
 //
 // It only raises a budget, so it never admits more than a version without it, and ESTOL_MAX switches it off with the rest of the
@@ -45,7 +45,8 @@ var (
 	peakLockWait    = time.Second
 )
 
-// learnKey is what readings are kept under: the profile name and its service names. Two repositories that name their profiles alike
+// learnKey is what readings are kept under: the profile name and the names of its services that run (runNames: a compose job is not one of
+// them, because a lease's Want leaves it out and the reading is kept under Want). Two repositories that name their profiles alike
 // and run other services do not share readings (the file is the state dir's, and a state dir serves every repository of the machine).
 func learnKey(name string, services []string) string {
 	s := slices.Clone(services)
@@ -122,12 +123,11 @@ func (a *App) learnedMiB(p Profile) int {
 	if !a.byMemory() || a.State == "" {
 		return 0
 	}
-	limits, names := 0, make([]string, 0, len(p.Svcs))
+	limits := 0 // every service, a job too, as leaseWeightByLimits does
 	for _, s := range p.Svcs {
 		limits += memoryMiB(s.Memory)
-		names = append(names, s.Name)
 	}
-	return learnedWeight(a.readLearned().Profiles[learnKey(p.Name, names)], time.Now().UTC().Unix()/86400, limits)
+	return learnedWeight(a.readLearned().Profiles[learnKey(p.Name, p.runNames())], time.Now().UTC().Unix()/86400, limits)
 }
 
 // budgetFor is what one lease of the profile is budgeted when it is made: the larger of leaseWeightWithData and what was learned.
