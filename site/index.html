@@ -411,7 +411,7 @@ footer{padding:34px 0 44px;background:var(--sand)!important}
       <li><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-apachekafka"/></svg><b>Kafka 3.9</b></li>
       <li><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-elasticsearch"/></svg><b>Elasticsearch</b></li>
     </ul>
-    <p class="small">Postgres and MySQL start with your schema in them. The others start empty, or from a <a href="#data">snapshot</a>.</p>
+    <p class="small">Postgres, MySQL and MariaDB start with your schema in them. The others start empty, or from a <a href="#data">snapshot</a>.</p>
   </div>
 </div>
 
@@ -590,7 +590,7 @@ Do not edit .estol.json unless the task is about the profile.</pre>
     <div class="qa">
       <details open><summary>Do I have to change my tests?</summary><p>Only if they hard-code a host or port.</p></details>
       <details><summary>Why not testcontainers?</summary><p>testcontainers is a library inside your test code. estol wraps the test command, so one profile covers the whole repo in any language, and one limit covers every agent on the machine.</p></details>
-      <details><summary>How many agents can run at once?</summary><p>Up to 12, if they fit in your Docker VM's memory. Our 6&nbsp;GiB VM holds 12 small ones, fewer with bigger services. When eight started at the same moment, all of them were ready after 2.97&nbsp;s.</p></details>
+      <details><summary>How many agents can run at once?</summary><p>Up to 12, if they fit in your Docker VM's memory. Our 6&nbsp;GiB VM holds 12 small ones, fewer with bigger services or a lot of data. estol also remembers how much memory earlier runs used, and keeps that much free for the next one. When eight started at the same moment, all of them were ready after 2.97&nbsp;s.</p></details>
       <details><summary>Is it safe to hand to an agent?</summary><p>Only with a profile you trust. Its <code>migrate</code> and <code>after_ready</code> commands run on your machine with your permissions, so an agent that can edit <code>.estol.json</code> can run host commands. A compose file can mount host paths. Read both before you run estol in a repository you didn't write. Databases listen on 127.0.0.1 only.</p></details>
     </div>
   </div>

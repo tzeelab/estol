@@ -112,7 +112,9 @@ Your ports and the end of the `lease` line will differ. A second run took about 
 2. **Build once.** estol runs your migrations against a fresh database and keeps the result as a Docker image, the *golden image*. It is rebuilt only when the migrations or the settings change.
 3. **Run.** Each `estol run` starts its own containers from that image, called a *lease*, with the data in memory. When your command ends, the lease is removed.
 
-If an agent is killed, a later `estol run` removes what it left behind, once that lease is two minutes old. The details are in [docs/design.md](docs/design.md).
+If an agent is killed, a later `estol run` removes what it left behind, once that lease is two minutes old.
+
+estol starts only as many leases as fit in Docker's memory, and 12 at most unless you set `ESTOL_MAX`. It counts the memory limits of the services, the data in the image, and the most memory that earlier runs of the same profile used. The details are in [docs/design.md](docs/design.md).
 
 ## Use it in your project
 
@@ -183,7 +185,7 @@ What estol changes, what it refuses and what was tested is in [docs/compose.md](
 
 | You want | Use |
 |---|---|
-| MongoDB, Elasticsearch or Redis to start with data in it | [`snapshot`](docs/services.md#generic-services-with-a-snapshot): load the data once, and every run starts from a copy |
+| MongoDB, Elasticsearch, Kafka or Redis to start with data in it | [`snapshot`](docs/services.md#generic-services-with-a-snapshot): load the data once, and every run starts from a copy |
 | Clean databases again, without a new lease | `estol reset ID`: same ports, data back to the golden image |
 | Set-up steps in every run, such as creating buckets | [`after_ready`](docs/compose.md#after_ready): if a step fails, your command does not start |
 
@@ -285,7 +287,7 @@ More in [docs/usage.md](docs/usage.md#security). To report a vulnerability, see 
 | Platform | State |
 |---|---|
 | macOS on Apple Silicon with colima | Developed and measured here |
-| Linux with native Docker | Docker tests passed in CI (five of the six runs started by hand; the first failed a timing test, fixed since); a nightly run is set up |
+| Linux with native Docker | The Docker tests run in CI every night and pass, except those for Kafka, RabbitMQ, MongoDB and Elasticsearch, which are skipped there |
 | Docker Desktop, OrbStack, Intel Macs, rootless Docker, WSL2 | Untested |
 | Windows | Not supported |
 
